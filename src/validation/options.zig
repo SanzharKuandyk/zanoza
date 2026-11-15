@@ -1,5 +1,7 @@
 const std = @import("std");
 const root = @import("../root.zig");
+const channel = @import("../channel.zig");
+const scheduler = @import("../transport/scheduler.zig");
 
 fn requirePowerOfTwo(comptime name: []const u8, comptime value: usize) void {
     if (value == 0 or (value & (value - 1)) != 0)
@@ -8,6 +10,7 @@ fn requirePowerOfTwo(comptime name: []const u8, comptime value: usize) void {
 
 pub fn validate(comptime opts: root.Options) void {
     comptime {
+        @setEvalBranchQuota(100000);
         if (opts.max_clients == 0)
             @compileError("Options.max_clients must be greater than zero");
 
@@ -45,8 +48,14 @@ pub fn validate(comptime opts: root.Options) void {
         for (opts.channels) |ch| {
             switch (ch.kind) {
                 .ReliableOrdered, .ReliableUnordered => {
-                    if (ch.reliable_buffer == 0)
-                        @compileError("ChannelConfig.reliable_buffer must be greater than zero for reliable channels");
+                    validateWindow("ChannelConfig.reliable_buffer", ch.reliable_buffer);
+                    if (ch.kind == .ReliableUnordered) {
+                        validateWindow("ChannelConfig.unordered_recv_window", ch.unordered_recv_window);
+                        if (ch.unordered_recv_window < ch.reliable_buffer)
+                            @compileError("unordered_recv_window must cover reliable_buffer");
+                    } else if (ch.ordered_recv_window != 0) {
+                        validateWindow("ChannelConfig.ordered_recv_window", ch.ordered_recv_window);
+                    }
                 },
                 else => {},
             }
@@ -60,6 +69,27 @@ pub fn validate(comptime opts: root.Options) void {
                 if (cfg.fragment_size > opts.max_payload_size)
                     @compileError("FragConfig.fragment_size exceeds max_payload_size");
             }
+            const max_message = channel.messageLimit(ch, opts.max_payload_size);
+            if (max_message > channel.framingLimit(ch, opts.max_payload_size))
+                @compileError("ChannelConfig.max_message_size exceeds the channel framing limit");
+            validateLimits("ChannelConfig.send_limits", ch.send_limits, max_message);
+            validateLimits("ChannelConfig.receive_limits", ch.receive_limits, max_message);
+            validateLimits("Options.peer_send_limits", opts.peer_send_limits, max_message);
+            validateLimits("Options.total_send_limits", opts.total_send_limits, max_message);
+            validateLimits("Options.peer_receive_limits", opts.peer_receive_limits, max_message);
+            validateLimits("Options.total_receive_limits", opts.total_receive_limits, max_message);
         }
+        if (opts.send_bytes_per_tick < scheduler.largestPacket(opts))
+            @compileError("Options.send_bytes_per_tick must fit one maximum channel-data packet");
     }
+}
+
+fn validateWindow(comptime name: []const u8, comptime value: usize) void {
+    requirePowerOfTwo(name, value);
+    if (value > 16384) @compileError(name ++ " must be at most 16384");
+}
+
+fn validateLimits(comptime name: []const u8, comptime limits: root.QueueLimits, comptime max_message: usize) void {
+    if (limits.max_messages == 0) @compileError(name ++ ".max_messages must be positive");
+    if (limits.max_bytes < max_message) @compileError(name ++ ".max_bytes must fit one maximum-sized message");
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 
 const packet = @import("packet.zig");
+const QueueLimits = @import("message_pool.zig").QueueLimits;
 
 pub const ChannelKind = enum {
     Unreliable,
@@ -20,8 +21,12 @@ pub const FragmentationPolicy = enum {
 
 /// Per-channel configuration. Use as elements of `Options.channels`.
 pub const ChannelConfig = struct {
+    /// Null uses the maximum size supported by this channel's framing.
+    max_message_size: ?usize = null,
+    send_limits: QueueLimits = .{ .max_bytes = 256 * 1024, .max_messages = 64 },
+    receive_limits: QueueLimits = .{ .max_bytes = 256 * 1024, .max_messages = 64 },
     kind: ChannelKind,
-    /// Unacked send slots per connection (ReliableOrdered / ReliableUnordered send side).
+    /// Maximum in-flight reliable packet sequence span.
     reliable_buffer: usize = 64,
     /// Future-packet recv buffer depth (ReliableOrdered recv side). 0 = no buffering.
     ordered_recv_window: usize = 32,
@@ -38,6 +43,16 @@ pub const FragConfig = struct {
     fragment_size: usize,
     frag_assembly_slots: usize,
 };
+
+pub fn framingLimit(config: ChannelConfig, payload_size: usize) usize {
+    const frag = config.frag_config orelse return payload_size;
+    const fragmented_max = @min(std.math.maxInt(u16), 255 * frag.fragment_size);
+    return if (frag.policy == .always) fragmented_max else @max(payload_size, fragmented_max);
+}
+
+pub fn messageLimit(config: ChannelConfig, payload_size: usize) usize {
+    return config.max_message_size orelse framingLimit(config, payload_size);
+}
 
 pub const ChannelInfo = struct {
     config: ChannelConfig,
@@ -161,6 +176,7 @@ pub fn ChannelLayout(comptime channels: []const ChannelConfig) type {
     };
 }
 
+// TODO: Rethink, currently confusing + should be tracked
 /// Per-connection smoothed RTT state for adaptive retransmission.
 pub const RttState = struct {
     srtt: u64 = 0,
@@ -261,6 +277,7 @@ pub fn ReliableState(comptime buf_size: usize, comptime data_cap: usize) type {
             return next_seq;
         }
 
+        // TODO: probably move out to separate fragment send state?
         /// Retain fragment metadata alongside the bytes needed for retransmission.
         pub fn pushFragment(self: *Self, data: []const u8, now: u64, fragment: packet.FragmentHeader) ?u16 {
             const seq = self.push(data, now) orelse return null;
@@ -298,6 +315,7 @@ pub const ReliableOrderedRecvAction = enum {
     drop,
 };
 
+// TODO: Change API later
 pub fn ReliableOrderedRecvState(
     comptime recv_window_size: usize,
     comptime max_packet_size: usize,
@@ -325,6 +343,7 @@ pub fn ReliableOrderedRecvState(
             return self.receiveFragment(allocator, seq, body, null);
         }
 
+        // TODO: probably move out to separate fragment send state?
         pub fn receiveFragment(
             self: *Self,
             allocator: std.mem.Allocator,
@@ -346,7 +365,7 @@ pub fn ReliableOrderedRecvState(
             const futures = try self.getOrCreateFutures(allocator);
             const idx = @as(usize, seq) % recv_window_size;
             const entry = &futures[idx];
-            if (entry.active and entry.seq == seq) return .ack_only;
+            if (entry.active) return if (entry.seq == seq) .ack_only else .drop;
 
             // Store the packet until the missing gap before it is received.
             const copy_len = @min(body.len, max_packet_size);
@@ -436,26 +455,19 @@ pub fn ReliableUnorderedRecvState(comptime window_size: usize) type {
         newest_seq: u16 = 0,
         seen: [window_size]?u16 = @splat(null),
 
+        pub fn inspect(self: *const Self, seq: u16) ReliableUnorderedRecvAction {
+            if (!self.initialized) return .deliver;
+            if (!seqGreater(seq, self.newest_seq) and self.newest_seq -% seq >= window_size) return .stale;
+            if (self.seen[indexFor(seq)] == seq) return .duplicate;
+            return .deliver;
+        }
+
         pub fn classify(self: *Self, seq: u16) ReliableUnorderedRecvAction {
-            if (!self.initialized) {
-                self.initialized = true;
-                self.newest_seq = seq;
-                self.seen[indexFor(seq)] = seq;
-                return .deliver;
-            }
-
-            if (!seqGreater(seq, self.newest_seq)) {
-                const behind = self.newest_seq -% seq;
-                if (behind >= window_size) return .stale;
-            }
-
-            const idx = indexFor(seq);
-            if (self.seen[idx]) |seen_seq| {
-                if (seen_seq == seq) return .duplicate;
-            }
-
-            self.seen[idx] = seq;
-            if (seqGreater(seq, self.newest_seq)) self.newest_seq = seq;
+            const action = self.inspect(seq);
+            if (action != .deliver) return action;
+            self.seen[indexFor(seq)] = seq;
+            if (!self.initialized or seqGreater(seq, self.newest_seq)) self.newest_seq = seq;
+            self.initialized = true;
             return .deliver;
         }
 

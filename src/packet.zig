@@ -161,26 +161,45 @@ fn writePacket(comptime opts: Options, packet: Packet(opts), writer: *std.Io.Wri
         .ConnectionAccepted => try writer.writeByte(@backingInt(PacketKind.ConnectionAccepted)),
         .Disconnect => try writer.writeByte(@backingInt(PacketKind.Disconnect)),
         .Payload => |payload| {
-            try validatePayload(opts, payload.header, payload.len);
-
-            var flags: u8 = 0;
-            if (payload.header.is_ack) flags |= ACK_FLAG;
-            if (payload.header.fragment != null) flags |= FRAGMENT_FLAG;
-
-            try writer.writeByte(@backingInt(PacketKind.Payload));
-            try writer.writeByte(flags);
-            try writer.writeByte(payload.header.channel_id);
-            try writer.writeInt(u16, payload.header.seq, .big);
-            try writer.writeInt(u16, payload.len, .big);
-            if (payload.header.fragment) |fragment| {
-                try writer.writeInt(u16, fragment.msg_id, .big);
-                try writer.writeByte(fragment.frag_count);
-                try writer.writeByte(fragment.frag_index);
-                try writer.writeInt(u16, fragment.total_size, .big);
-            }
-            try writer.writeAll(payload.body[0..payload.len]);
+            if (payload.len > opts.max_payload_size) return error.PayloadTooLarge;
+            try writePayload(opts, writer, payload.header, payload.body[0..payload.len]);
         },
     }
+}
+
+pub fn serializePayload(comptime opts: Options, header: PayloadHeader, bytes: []const u8, out: []u8) SerializeError![]const u8 {
+    if (bytes.len > opts.max_payload_size) return error.PayloadTooLarge;
+    if (out.len < header.wireSize() + bytes.len) return error.BufferTooSmall;
+    var writer = std.Io.Writer.fixed(out);
+    writer.writeByte(PROTOCOL_VERSION) catch unreachable;
+    writePayload(opts, &writer, header, bytes) catch |err| switch (err) {
+        error.WriteFailed => return error.BufferTooSmall,
+        error.InvalidPacket => return error.InvalidPacket,
+        error.PayloadTooLarge => return error.PayloadTooLarge,
+    };
+    return writer.buffered();
+}
+
+fn writePayload(comptime opts: Options, writer: *std.Io.Writer, header: PayloadHeader, bytes: []const u8) WriteError!void {
+    const len: u16 = @intCast(bytes.len);
+    try validatePayload(opts, header, len);
+
+    var flags: u8 = 0;
+    if (header.is_ack) flags |= ACK_FLAG;
+    if (header.fragment != null) flags |= FRAGMENT_FLAG;
+
+    try writer.writeByte(@backingInt(PacketKind.Payload));
+    try writer.writeByte(flags);
+    try writer.writeByte(header.channel_id);
+    try writer.writeInt(u16, header.seq, .big);
+    try writer.writeInt(u16, len, .big);
+    if (header.fragment) |fragment| {
+        try writer.writeInt(u16, fragment.msg_id, .big);
+        try writer.writeByte(fragment.frag_count);
+        try writer.writeByte(fragment.frag_index);
+        try writer.writeInt(u16, fragment.total_size, .big);
+    }
+    try writer.writeAll(bytes);
 }
 
 pub fn deserialize(comptime opts: Options, bytes: []const u8) DeserializeError!Packet(opts) {

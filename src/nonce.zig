@@ -10,6 +10,7 @@ pub fn RecentNonces(comptime Window: usize) type {
 
         pub fn init(allocator: std.mem.Allocator) std.mem.Allocator.Error!Self {
             var seen = std.AutoHashMap(u64, void).init(allocator);
+            errdefer seen.deinit();
             try seen.ensureTotalCapacity(Window);
             return .{
                 .order = .{},

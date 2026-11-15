@@ -17,7 +17,7 @@ pub const net_opts: zanoza.Options = .{
         .{ .kind = .UnreliableLatest }, // ch 3 — player input / heartbeat (client → server)
         .{ .kind = .Unreliable }, // ch 4 — chat: fire-and-forget
     },
-    // Resend a reliable message if its ACK hasn't arrived within this window.
+    // Minimum retransmission timeout for in-flight reliable packets.
     .reliable_resend_ns = 80 * std.time.ns_per_ms,
     .messages_queue_size = 128,
     .events_queue_size = 64,

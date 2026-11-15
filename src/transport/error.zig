@@ -8,8 +8,10 @@ pub const TransportError = error{
     InvalidChannel,
     /// The complete message exceeds the channel or fragment wire limits.
     MessageTooLarge,
-    /// The next reliable send slots are still awaiting acknowledgement.
+    /// Legacy send error retained for callers of earlier transport versions.
     ReliableBufferFull,
+    /// A pending-message storage budget is exhausted.
+    WouldBlock,
 } || std.mem.Allocator.Error;
 
 /// Client transport operations also expose the raw client state-machine errors.

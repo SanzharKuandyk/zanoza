@@ -76,7 +76,8 @@ const Client = zanoza.TransportClient(options, void);
 ```
 
 Call `tick()` regularly, drain `pollEvent()`, and send after the connection event.
-Channel IDs are indexes into `options.channels`, so channel 0 above suits position
+Successful sends copy the full message into bounded storage. `tick()` handles packet
+creation, transmission, and retries. Channel IDs are indexes into `options.channels`, so channel 0 above suits position
 updates and channel 1 suits game events.
 
 Read messages with `peekMessage()` and `messageData()`. Call `consumeMessage()`
@@ -219,13 +220,31 @@ Each channel has these settings.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `kind` | Required | Delivery mode |
-| `reliable_buffer` | `64` | Unacknowledged send slots for reliable channels |
+| `reliable_buffer` | `64` | Maximum in-flight reliable sequence span |
 | `ordered_recv_window` | `32` | Buffered future packets for `ReliableOrdered`, with `0` disabling buffering |
 | `unordered_recv_window` | `64` | Deduplication window for `ReliableUnordered` |
 | `frag_config` | `null` | Optional fragmentation settings |
+| `max_message_size` | `null` | Optional cap for a complete message, derived from framing by default |
+| `send_limits` / `receive_limits` | 256 KiB and 64 messages each | Owned payload budgets per channel and peer |
 
-Each channel uses its own configured capacities. Server reliable send buffers and
-ordered receive windows are allocated on first use. RTT tracking computes the
+Each channel uses its own configured capacities. Reliable send windows and
+unordered receive windows must be powers of two up to 16,384, with the unordered
+receive window covering its peer's send window. Ordered receive windows can also
+be zero. Configure compatible windows on both endpoints.
+
+`peer_send_limits` and `peer_receive_limits` default to 1 MiB and 256 messages
+each. `total_send_limits` and `total_receive_limits` default to 32 MiB and 8,192
+messages each across the transport. Byte limits count owned payload bytes.
+Message limits include empty messages. Descriptor pools allocate on first use
+and reserve reusable storage of up to 256 bytes per slot. Larger payloads use
+exact-size allocations. Byte budgets track live payload length. Pool storage,
+in-flight packet entries, and ordered future-packet storage cost additional
+memory. Each applicable byte budget must fit at least one maximum-sized message.
+
+`send_bytes_per_tick` defaults to 64 KiB across the transport and must fit the
+largest configured channel-data packet, headers included. It counts first
+transmissions and retries. The raw outgoing queue remains available for
+handshakes, control packets, and explicit raw sends. RTT tracking computes the
 retransmission timeout as `max(smoothed_rtt * 2, reliable_resend_ns)`.
 
 `ServerConfig` supplies the protocol ID, handshake lifetime, client timeout,
@@ -287,12 +306,18 @@ message size.
 | Fragmented data header | 14 bytes, plus fragment data |
 | Complete fragmented message | `min(65_535, 255 * fragment_size)` bytes |
 | Fragment count | 255 |
-| Send admission | Every fragment must fit the available outgoing slots and, for reliable channels, reliable send slots |
+| Send admission | One complete message must fit the channel, peer, and transport send budgets |
 
-Oversized ordinary messages return `MessageTooLarge`. Reliable fragments are
-acknowledged and retransmitted individually. Assembly slot selection uses the
-message ID modulo `frag_assembly_slots`, and a collision replaces an incomplete
-assembly.
+Oversized messages return `MessageTooLarge`. `tick()` streams fragments as the
+send window opens, so a message can use more fragments than `reliable_buffer`
+has slots. On reliable channels, earlier messages must be acknowledged before
+a fragmented message starts. Later messages wait for its last ACK. Other
+channels and peers can continue.
+
+The receiver reserves storage for a complete assembly and retains acknowledged
+data through application consumption. Capacity pressure withholds ACKs for
+reliable packets the receiver cannot retain. Unreliable assemblies can evict
+the oldest incomplete assembly to free a slot.
 
 Transport `messageData()` returns the whole assembled message. Its bytes are valid
 until `consumeMessage()` or transport cleanup. `pollMessage()` copies at most
@@ -323,11 +348,17 @@ Each client, server, and transport type exposes `Error`. For a transport `T`,
 errors. `initWithSocket` uses `T.Error`. Custom sockets define their additional
 constructor errors.
 
-`ReliableBufferFull` means the next reliable send slots are awaiting ACKs.
-`IoError` means a bounded queue or payload pool is exhausted. Let the transport
-tick and retain reliable application messages for a later retry.
+`WouldBlock` means pending-message storage is full. Retain the application
+message and retry once the transport has freed capacity. `sendCapacity()`
+reports remaining payload bytes and message slots for a channel, including
+replacement capacity on `UnreliableLatest`. `sendOnChannel()` performs the
+admission check. Raw state-machine methods still use `IoError` for bounded
+queues and payload pools.
 `MessageTooLarge` reports a size limit, `InvalidChannel` reports an unknown
 channel ID, and `OutOfMemory` reports a failed library allocation.
+
+Clients can supply an allocator through `initWithAllocator()` or
+`initWithSocketAndAllocator()`. The existing constructors use the page allocator.
 
 The transport's `tick()` handles packet-processing and socket I/O outcomes
 internally. Its return type is `void`.

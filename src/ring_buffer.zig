@@ -5,6 +5,7 @@ pub fn RingQueue(comptime T: type, comptime N: usize) type {
     }
     const mask = N - 1;
 
+    // Clean up the API
     return struct {
         const Self = @This();
 

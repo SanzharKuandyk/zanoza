@@ -7,11 +7,19 @@ pub const Address = std.Io.net.IpAddress;
 pub const handshake = @import("handshake.zig");
 
 pub const ChannelKind = @import("channel.zig").ChannelKind;
+pub const QueueLimits = @import("message_pool.zig").QueueLimits;
 pub const ChannelConfig = @import("channel.zig").ChannelConfig;
 
 /// Single comptime config shared by both Server and Client.
 /// Both sides must use identical options — the wire format depends on it.
 pub const Options = struct {
+    peer_send_limits: QueueLimits = .{ .max_bytes = 1024 * 1024, .max_messages = 256 },
+    total_send_limits: QueueLimits = .{ .max_bytes = 32 * 1024 * 1024, .max_messages = 8192 },
+    peer_receive_limits: QueueLimits = .{ .max_bytes = 1024 * 1024, .max_messages = 256 },
+    total_receive_limits: QueueLimits = .{ .max_bytes = 32 * 1024 * 1024, .max_messages = 8192 },
+    /// Serialized channel data and retransmissions across the entire transport.
+    send_bytes_per_tick: usize = 64 * 1024,
+
     max_clients: usize = 1024,
     /// Maximum number of simultaneous pending handshakes. Each holds a client slot.
     /// Defaults to `max_clients * 2` when null.

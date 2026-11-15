@@ -1,4 +1,7 @@
 const std = @import("std");
+const storage = @import("../message_pool.zig");
+const send_state = @import("../send_state.zig");
+const scheduler = @import("scheduler.zig");
 const TransportClientError = @import("error.zig").TransportClientError;
 const root = @import("../root.zig");
 const validation = @import("../validation/root.zig");
@@ -22,10 +25,14 @@ pub fn TransportClient(comptime opts: root.Options, comptime SocketType: type) t
     const Cli = client_mod.Client(opts);
     const max_packet_size = packet_mod.maxPacketSize(opts);
     const max_payload_size = opts.max_payload_size;
-    const PoolRef = Cli.PayloadPool.Ref;
 
-    const Layout = channel_mod.ChannelLayout(opts.channels);
-    const channel_count = Layout.channel_count;
+    const peer_count = 1;
+    const Peer = struct {
+        generation: ?u64 = null,
+        send_used: root.QueueLimits = storage.empty,
+        receive_used: root.QueueLimits = storage.empty,
+        scheduling: scheduler.Peer = .{},
+    };
 
     const States = state_mod.States(opts.channels, opts.max_payload_size, .embedded);
     const initial_states = state_mod.initStates(opts.channels, opts.max_payload_size, .embedded);
@@ -41,7 +48,7 @@ pub fn TransportClient(comptime opts: root.Options, comptime SocketType: type) t
         /// Constructor errors include the selected socket implementation's open errors.
         pub const InitError = Error || socket_mod.OpenError(Socket);
 
-        fn ChannelState(comptime channel_id: u8) type {
+        fn ChannelState(comptime channel_id: usize) type {
             return state_mod.ChannelState(opts.channels[channel_id], opts.max_payload_size, .embedded);
         }
 
@@ -54,41 +61,49 @@ pub fn TransportClient(comptime opts: root.Options, comptime SocketType: type) t
             len: usize,
         };
 
-        /// Payload is either a reference into the SM pool (non-fragmented) or a
-        /// heap-allocated buffer (assembled from fragments).
-        pub const MessagePayload = union(enum) {
-            pooled: PoolRef,
-            assembled: []u8,
-        };
-
+        /// A view of a retained message, valid until consumption or disconnect.
         pub const MessageView = struct {
             channel_id: u8,
-            payload: MessagePayload,
+            payload: storage.Handle,
+            generation: u64,
         };
 
         cli: Cli,
         socket: Socket,
         allocator: std.mem.Allocator,
+        peer: Peer = .{},
+        total_send_used: root.QueueLimits = storage.empty,
+        total_receive_used: root.QueueLimits = storage.empty,
+        send_cursor: scheduler.Cursor = .{},
+        ready_cursor: usize = 0,
         channel_states: States,
         rtt_state: channel_mod.RttState,
         events: RingQueue(Event, opts.events_queue_size),
         messages: RingQueue(MessageView, opts.messages_queue_size),
 
         pub fn init(config: root.ClientConfig, bind_addr: root.Address) InitError!Self {
+            return initWithAllocator(std.heap.page_allocator, config, bind_addr);
+        }
+
+        pub fn initWithAllocator(allocator: std.mem.Allocator, config: root.ClientConfig, bind_addr: root.Address) InitError!Self {
             const socket = try Socket.open(bind_addr);
             errdefer {
                 var s = socket;
                 s.close();
             }
-            return initWithSocket(config, socket);
+            return initWithSocketAndAllocator(allocator, config, socket);
         }
 
         pub fn initWithSocket(config: root.ClientConfig, socket: Socket) TransportClientError!Self {
-            const cli = try Cli.init(config);
+            return initWithSocketAndAllocator(std.heap.page_allocator, config, socket);
+        }
+
+        pub fn initWithSocketAndAllocator(allocator: std.mem.Allocator, config: root.ClientConfig, socket: Socket) TransportClientError!Self {
+            const cli = try Cli.initWithAllocator(allocator, config);
             return .{
                 .cli = cli,
                 .socket = socket,
-                .allocator = std.heap.page_allocator,
+                .allocator = allocator,
                 .channel_states = initial_states,
                 .rtt_state = .{},
                 .events = .{},
@@ -97,247 +112,188 @@ pub fn TransportClient(comptime opts: root.Options, comptime SocketType: type) t
         }
 
         pub fn deinit(self: *Self) void {
-            self.clearMessages();
             self.resetChannelState();
             self.socket.close();
             self.cli.deinit();
         }
 
         pub fn tick(self: *Self) void {
-            self.cli.updateNow();
-            const now_ns = self.cli.getCurrentTime();
-
-            self.flushOutgoing();
-
-            var buf: [max_packet_size]u8 = undefined;
-            while (self.socket.recvfrom(&buf)) |result| {
-                if (!AddressKey.eql(
-                    AddressKey.fromAddress(result.addr),
-                    AddressKey.fromAddress(self.cli.config.server_addr),
-                )) continue;
-
-                self.cli.handlePacket(buf[0..result.len]) catch {};
-            }
-
-            while (self.cli.peekEvent()) |ev| {
-                switch (ev.*) {
-                    .Connected => {
-                        self.resetChannelState();
-                        _ = self.events.pushBack(.Connected);
-                    },
-                    .Disconnected => {
-                        self.resetChannelState();
-                        _ = self.events.pushBack(.Disconnected);
-                    },
-                }
-                self.cli.consumeEvent();
-            }
-
-            // Drain SM message queue (payloads from wire -> pool).
-            while (self.cli.peekMessage()) |raw| {
-                const ref = raw.payload;
-                const header = raw.header;
-                self.cli.consumeMessage();
-                self.handleIncoming(header, ref);
-            }
-
-            self.flushOutgoing();
-            self.retransmitReliable(now_ns);
-            self.flushOutgoing();
+            self.tickAt(std.Io.Timestamp.now(self.cli.io_threaded.io(), .awake));
         }
 
-        fn flushOutgoing(self: *Self) void {
-            var buf: [max_packet_size]u8 = undefined;
+        pub const tickForTest = if (@import("builtin").is_test) tickAt else {};
+
+        fn tickAt(self: *Self, timestamp: std.Io.Timestamp) void {
+            self.cli.update(timestamp);
+            const now = self.cli.getCurrentTime();
+            var scratch: [max_packet_size]u8 = undefined;
+            self.processEvents();
+            self.flushOutgoing(&scratch);
+            self.drainIncoming(now, &scratch);
+            while (self.socket.recvfrom(&scratch)) |result| {
+                if (!AddressKey.eql(AddressKey.fromAddress(result.addr), AddressKey.fromAddress(self.cli.config.server_addr))) continue;
+                self.cli.handlePacket(scratch[0..result.len]) catch {};
+                self.processEvents();
+                self.flushOutgoing(&scratch);
+                self.drainIncoming(now, &scratch);
+            }
+            if (self.peer.generation != null) self.drainOrdered(now);
+            self.publishReady();
+            if (self.total_send_used.max_messages != 0) {
+                scheduler.run(opts, self, &self.send_cursor, peer_count, now, &scratch);
+            }
+        }
+
+        fn processEvents(self: *Self) void {
+            self.syncPeer();
+            while (self.cli.pollEvent()) |event| {
+                _ = self.events.pushBack(switch (event) {
+                    .Connected => .Connected,
+                    .Disconnected => .Disconnected,
+                });
+            }
+        }
+
+        fn syncPeer(self: *Self) void {
+            const generation: ?u64 = if (self.cli.state == .Connected) self.cli.generation else null;
+            if (self.peer.generation == generation) return;
+            self.resetChannelState();
+            self.peer.generation = generation;
+        }
+
+        fn flushOutgoing(self: *Self, scratch: []u8) void {
             while (self.cli.peekOutgoing()) |out| {
-                const len = packet_mod.serialize(opts, out.packet, buf[0..]) catch {
-                    self.cli.consumeOutgoing();
-                    continue;
-                };
-                self.socket.sendto(out.addr, buf[0..len]);
-                self.cli.consumeOutgoing();
+                defer self.cli.consumeOutgoing();
+                if (out.owner) |owner| {
+                    if (self.cli.state != .Connected or self.cli.generation != owner) continue;
+                }
+                const len = packet_mod.serialize(opts, out.packet, scratch) catch continue;
+                self.socket.sendto(out.addr, scratch[0..len]);
             }
         }
 
-        fn handleIncoming(self: *Self, hdr: packet_mod.PayloadHeader, ref: PoolRef) void {
-            inline for (opts.channels, 0..) |_, index| {
-                if (hdr.channel_id == index) return self.handleChannelIncoming(@intCast(index), hdr, ref);
-            }
-            self.cli.releasePayload(ref);
-        }
-
-        fn handleChannelIncoming(self: *Self, comptime channel_id: u8, hdr: packet_mod.PayloadHeader, ref: PoolRef) void {
-            const body = self.cli.payloadData(ref);
-            const ch_idx = channel_id;
-            if (ch_idx >= channel_count) {
-                self.cli.releasePayload(ref);
-                return;
-            }
-            const kind = comptime Layout.kind(ch_idx);
-            if (hdr.is_ack) {
-                self.handleAck(ch_idx, kind, hdr.seq);
-                self.cli.releasePayload(ref);
-                return;
-            }
-
-            switch (kind) {
-                .Unreliable => {},
-                .UnreliableLatest => {
-                    if (!self.acceptLatest(ch_idx, hdr.seq)) {
-                        self.cli.releasePayload(ref);
-                        return;
+        fn drainIncoming(self: *Self, now: u64, scratch: []u8) void {
+            while (self.cli.peekMessage()) |message| {
+                const raw = message.*;
+                self.cli.consumeMessage();
+                defer self.cli.releasePayload(raw.payload);
+                if (self.peer.generation != raw.generation) continue;
+                const data = self.cli.payloadData(raw.payload);
+                inline for (opts.channels, 0..) |_, channel_id| {
+                    if (raw.header.channel_id == channel_id) {
+                        self.handleChannelIncoming(channel_id, raw.header, data, now, scratch);
                     }
-                },
-                .ReliableOrdered => {
-                    self.handleReliableOrdered(ch_idx, hdr.seq, hdr.fragment, ref);
-                    return;
-                },
-                .ReliableUnordered => {
-                    if (!self.acceptReliableUnordered(ch_idx, hdr.seq)) {
-                        self.cli.releasePayload(ref);
-                        return;
-                    }
-                },
-            }
-
-            if (hdr.fragment) |fragment| {
-                self.handleFragmentBytes(ch_idx, fragment, body);
-                self.cli.releasePayload(ref);
-            } else {
-                self.enqueueMessage(ch_idx, .{ .pooled = ref });
-            }
-        }
-
-        fn retransmitReliable(self: *Self, now_ns: u64) void {
-            const rto = self.rtt_state.rto(opts.reliable_resend_ns);
-            inline for (opts.channels, 0..) |config, channel_id| {
-                switch (config.kind) {
-                    .ReliableOrdered, .ReliableUnordered => {
-                        self.retransmitState(&self.channel_states[channel_id].send, @intCast(channel_id), now_ns, rto);
-                    },
-                    else => {},
                 }
             }
         }
 
-        fn retransmitState(self: *Self, rel: anytype, comptime channel_id: u8, now_ns: u64, rto: u64) void {
-            for (&rel.entries) |*e| {
-                if (!e.active) continue;
-                if (now_ns -| e.sent_at < rto) continue;
+        fn handleChannelIncoming(self: *Self, comptime channel_id: usize, header: packet_mod.PayloadHeader, data: []const u8, now: u64, scratch: []u8) void {
+            const state = &self.channel_states[channel_id];
+            if (header.is_ack) {
+                if (self.sendState(channel_id)) |send| {
+                    if (send.handleAck(header.seq, now, self.allocator, self.sendUsage(channel_id))) |sample| {
+                        self.rtt_state.update(sample);
+                    }
+                }
+                return;
+            }
+            if (state.recv.accept(header, data, now, self.allocator, self.receiveUsage(channel_id), opts.peer_receive_limits, opts.total_receive_limits)) {
+                const ack: packet_mod.PayloadHeader = .{ .channel_id = header.channel_id, .seq = header.seq, .is_ack = true };
+                const wire = packet_mod.serializePayload(opts, ack, &.{}, scratch) catch unreachable;
+                self.socket.sendto(self.cli.config.server_addr, wire);
+            }
+        }
 
-                const out = self.cli.reservePayloadSlot() catch continue;
-                out.packet.Payload.header = .{
-                    .channel_id = channel_id,
-                    .seq = e.seq,
-                    .fragment = e.fragment,
-                };
-                @memcpy(out.packet.Payload.body[0..e.len], e.data[0..e.len]);
-                out.packet.Payload.len = @intCast(e.len);
-                e.sent_at = now_ns;
+        fn drainOrdered(self: *Self, now: u64) void {
+            inline for (opts.channels, 0..) |_, channel_id| {
+                self.channel_states[channel_id].recv.drainOrdered(now, self.allocator, self.receiveUsage(channel_id), opts.peer_receive_limits, opts.total_receive_limits);
             }
         }
 
         pub fn sendOnChannel(self: *Self, channel_id: u8, data: []const u8) TransportClientError!void {
+            if (self.cli.state != .Connected) return error.InvalidState;
+            self.syncPeer();
             inline for (opts.channels, 0..) |_, index| {
-                if (channel_id == index) return self.sendOnConfiguredChannel(@intCast(index), data);
+                if (channel_id == index) return self.admit(index, data);
             }
             return error.InvalidChannel;
         }
 
-        fn sendOnConfiguredChannel(self: *Self, comptime channel_id: u8, data: []const u8) TransportClientError!void {
-            if (channel_id >= channel_count) return error.InvalidChannel;
+        /// Effective pending capacity, including replacement credit for UnreliableLatest.
+        pub fn sendCapacity(self: *const Self, channel_id: u8) TransportClientError!root.QueueLimits {
             if (self.cli.state != .Connected) return error.InvalidState;
-
-            const config = comptime Layout.config(channel_id);
-            if (config.frag_config) |cfg| {
-                if (cfg.policy == .always or data.len > max_payload_size) {
-                    return self.sendFragmented(channel_id, data, cfg.fragment_size);
-                }
+            inline for (opts.channels, 0..) |_, index| {
+                if (channel_id == index) return self.capacity(index);
             }
-            if (data.len > max_payload_size) return error.MessageTooLarge;
-
-            const now_ns = self.cli.getCurrentTime();
-            var send_state_ptr: ?*ChannelState(channel_id).Send = null;
-            var seq: u16 = 0;
-
-            switch (config.kind) {
-                .Unreliable => {},
-                .UnreliableLatest => {
-                    const state = &self.channel_states[channel_id];
-                    state.send_seq +%= 1;
-                    seq = state.send_seq;
-                },
-                .ReliableOrdered => {
-                    const send = self.orderedSendState(channel_id) orelse return error.InvalidChannel;
-                    if (send.isNextNotEmpty()) return error.ReliableBufferFull;
-                    send_state_ptr = send;
-                },
-                .ReliableUnordered => {
-                    const send = self.unorderedSendState(channel_id) orelse return error.InvalidChannel;
-                    if (send.isNextNotEmpty()) return error.ReliableBufferFull;
-                    send_state_ptr = send;
-                },
-            }
-
-            // Commit the reliable entry only after reserving the outgoing slot.
-            const outgoing = try self.cli.reservePayloadSlot();
-            if (comptime config.kind == .ReliableOrdered or config.kind == .ReliableUnordered) {
-                if (send_state_ptr) |send| {
-                    seq = send.push(data, now_ns) orelse unreachable;
-                }
-            }
-
-            outgoing.packet.Payload.header = .{
-                .channel_id = channel_id,
-                .seq = seq,
-            };
-            @memcpy(outgoing.packet.Payload.body[0..data.len], data);
-            outgoing.packet.Payload.len = @intCast(data.len);
+            return error.InvalidChannel;
         }
 
-        fn sendFragmented(self: *Self, comptime channel_id: u8, data: []const u8, fragment_size: usize) TransportClientError!void {
-            if (self.cli.state != .Connected) return error.InvalidState;
+        fn admit(self: *Self, comptime channel_id: usize, data: []const u8) TransportClientError!void {
+            const config = opts.channels[channel_id];
+            if (data.len > channel_mod.messageLimit(config, opts.max_payload_size)) return error.MessageTooLarge;
+            const available = self.capacity(channel_id);
+            if (!available.fits(data.len)) return error.WouldBlock;
+            var fragmented = false;
+            var count: u16 = 1;
+            if (config.frag_config) |cfg| {
+                fragmented = cfg.policy == .always or data.len > opts.max_payload_size;
+                if (fragmented and data.len > 0) count = @intCast((data.len - 1) / cfg.fragment_size + 1);
+            }
 
-            // would have to increase `total_size` and `frag_count` field
-            // for fragments if more size needed
-            if (data.len > std.math.maxInt(u16)) return error.MessageTooLarge;
-            const fragment_count = if (data.len == 0) 1 else (data.len - 1) / fragment_size + 1;
-            if (fragment_count > std.math.maxInt(u8)) return error.MessageTooLarge;
+            const send = self.sendState(channel_id).?;
+            try send.admit(self.allocator, self.sendUsage(channel_id), available, data, fragmented, count);
+        }
 
-            const fragment_state = self.fragChannelPtr(channel_id) orelse return error.InvalidChannel;
-            const reliable_send = self.reliableSendState(channel_id);
-            // Admit the complete message before changing IDs, sequences, or queue lengths.
-            if (comptime opts.channels[channel_id].kind == .ReliableOrdered or opts.channels[channel_id].kind == .ReliableUnordered) {
-                if (reliable_send) |send| {
-                    if (!send.canPush(fragment_count)) return error.ReliableBufferFull;
+        fn capacity(self: *const Self, comptime channel_id: usize) root.QueueLimits {
+            const peer_used = self.peer.send_used;
+            const send = &self.channel_states[channel_id].send;
+            return send.capacity(peer_used, self.total_send_used, opts.peer_send_limits, opts.total_send_limits);
+        }
+
+        fn sendState(self: *Self, comptime channel_id: usize) ?*ChannelState(channel_id).Send {
+            return &self.channel_states[channel_id].send;
+        }
+
+        fn sendUsage(self: *Self, comptime channel_id: usize) storage.Usage {
+            return .{ .channel = &self.sendState(channel_id).?.used, .peer = &self.peer.send_used, .total = &self.total_send_used };
+        }
+
+        fn receiveUsage(self: *Self, comptime channel_id: usize) storage.Usage {
+            return .{ .channel = &self.channel_states[channel_id].recv.used, .peer = &self.peer.receive_used, .total = &self.total_receive_used };
+        }
+
+        pub fn schedulingPeer(self: *Self, _: usize) ?*scheduler.Peer {
+            if (self.peer.generation == null) return null;
+            return &self.peer.scheduling;
+        }
+
+        pub fn schedulingChannel(self: *Self, _: usize, index: usize) *scheduler.Channel {
+            inline for (opts.channels, 0..) |_, channel_id| {
+                if (index == channel_id) return &self.channel_states[channel_id].scheduling;
+            }
+            unreachable;
+        }
+
+        pub fn peekTransmission(self: *Self, _: usize, index: usize, now: u64) ?send_state.Candidate {
+            inline for (opts.channels, 0..) |_, channel_id| {
+                if (index == channel_id) {
+                    const send = self.sendState(channel_id) orelse return null;
+                    return send.peekCandidate(@intCast(channel_id), now, self.rtt_state.rto(opts.reliable_resend_ns));
                 }
             }
-            if (fragment_count > opts.outgoing_queue_size - self.cli.outgoing.len) return error.IoError;
-            fragment_state.next_msg_id +%= 1;
-            const now_ns = self.cli.getCurrentTime();
-            for (0..fragment_count) |index| {
-                const offset = index * fragment_size;
-                const chunk = data[offset..@min(offset + fragment_size, data.len)];
-                const fragment: packet_mod.FragmentHeader = .{
-                    .msg_id = fragment_state.next_msg_id,
-                    .frag_count = @intCast(fragment_count),
-                    .frag_index = @intCast(index),
-                    .total_size = @intCast(data.len),
-                };
-                const outgoing = self.cli.reservePayloadSlot() catch unreachable;
-                var seq: u16 = 0;
-                if (comptime opts.channels[channel_id].kind == .ReliableOrdered or opts.channels[channel_id].kind == .ReliableUnordered) {
-                    if (reliable_send) |send| {
-                        seq = send.pushFragment(chunk, now_ns, fragment) orelse unreachable;
-                    }
+            unreachable;
+        }
+
+        pub fn transmit(self: *Self, _: usize, index: usize, candidate: send_state.Candidate, now: u64, scratch: []u8) void {
+            inline for (opts.channels, 0..) |_, channel_id| {
+                if (index == channel_id) {
+                    self.socket.sendto(self.cli.config.server_addr, scheduler.writeData(opts, candidate, scratch));
+
+                    self.sendState(channel_id).?.commitSent(candidate, now, self.allocator, self.sendUsage(channel_id));
+                    return;
                 }
-                outgoing.packet.Payload.header = .{
-                    .channel_id = channel_id,
-                    .seq = seq,
-                    .fragment = fragment,
-                };
-                @memcpy(outgoing.packet.Payload.body[0..chunk.len], chunk);
-                outgoing.packet.Payload.len = @intCast(chunk.len);
             }
+            unreachable;
         }
 
         pub fn connect(self: *Self) TransportClientError!void {
@@ -349,7 +305,11 @@ pub fn TransportClient(comptime opts: root.Options, comptime SocketType: type) t
         }
 
         pub fn disconnect(self: *Self) void {
+            if (self.cli.state != .Connected) return;
+            // Retired data must not occupy the slot for the disconnect control packet.
+            self.cli.outgoing.clear();
             self.cli.disconnect();
+            self.syncPeer();
         }
 
         pub fn pollEvent(self: *Self) ?Event {
@@ -380,214 +340,66 @@ pub fn TransportClient(comptime opts: root.Options, comptime SocketType: type) t
         }
 
         pub fn messageData(self: *const Self, msg: *const MessageView) []const u8 {
-            return switch (msg.payload) {
-                .pooled => |ref| self.cli.payloadData(ref),
-                .assembled => |data| data,
-            };
+            if (self.peer.generation != msg.generation) return &.{};
+            inline for (opts.channels, 0..) |_, channel_id| {
+                if (msg.channel_id == channel_id) return self.channel_states[channel_id].recv.pool.data(msg.payload) orelse &.{};
+            }
+            unreachable;
         }
 
         pub fn consumeMessage(self: *Self) void {
-            const msg = self.messages.peekFront() orelse return;
-            switch (msg.payload) {
-                .pooled => |ref| self.cli.releasePayload(ref),
-                .assembled => |data| self.allocator.free(data),
+            const msg = self.messages.popFront() orelse return;
+
+            inline for (opts.channels, 0..) |_, channel_id| {
+                if (msg.channel_id == channel_id) {
+                    self.channel_states[channel_id].recv.release(msg.payload, self.allocator, self.receiveUsage(channel_id));
+                }
             }
-            self.messages.advance();
+            self.publishReady();
+        }
+
+        fn publishReady(self: *Self) void {
+            if (self.total_receive_used.max_messages == 0) return;
+            const count = peer_count * opts.channels.len;
+            var missed: usize = 0;
+            while (missed < count and !self.messages.isFull()) {
+                const index = self.ready_cursor % count;
+                self.ready_cursor = index + 1;
+
+                const generation = self.peer.generation orelse {
+                    missed += 1;
+                    continue;
+                };
+                var published = false;
+                inline for (opts.channels, 0..) |_, channel_id| {
+                    if (index % opts.channels.len == channel_id) {
+                        if (self.channel_states[channel_id].recv.takeReady()) |handle| {
+                            _ = self.messages.pushBack(.{
+                                .channel_id = @intCast(channel_id),
+                                .payload = handle,
+                                .generation = generation,
+                            });
+                            published = true;
+                        }
+                    }
+                }
+                missed = if (published) 0 else missed + 1;
+            }
         }
 
         pub fn getStateMachine(self: *Self) *Cli {
             return &self.cli;
         }
 
-        fn sendAck(self: *Self, comptime channel_id: u8, seq: u16) void {
-            const out = self.cli.reservePayloadSlot() catch return;
-            out.packet.Payload.header = .{ .channel_id = channel_id, .seq = seq, .is_ack = true };
-        }
-
-        fn handleAck(self: *Self, comptime channel_id: u8, comptime kind: channel_mod.ChannelKind, seq: u16) void {
-            const now_ns = self.cli.getCurrentTime();
-            const sent_at: ?u64 = switch (kind) {
-                .ReliableOrdered => blk: {
-                    const send = self.orderedSendState(channel_id) orelse break :blk null;
-                    break :blk send.ack(seq);
-                },
-                .ReliableUnordered => blk: {
-                    const send = self.unorderedSendState(channel_id) orelse break :blk null;
-                    break :blk send.ack(seq);
-                },
-                else => null,
-            };
-            if (sent_at) |t| {
-                self.rtt_state.update(now_ns -| t);
-            }
-        }
-
-        fn acceptLatest(self: *Self, comptime channel_id: u8, seq: u16) bool {
-            const recv = self.ulRecvState(channel_id) orelse return false;
-            return recv.accept(seq);
-        }
-
-        fn handleReliableOrdered(
-            self: *Self,
-            comptime channel_id: u8,
-            seq: u16,
-            fragment: ?packet_mod.FragmentHeader,
-            ref: PoolRef,
-        ) void {
-            const body = self.cli.payloadData(ref);
-            const recv = self.orderedRecvState(channel_id) orelse {
-                self.cli.releasePayload(ref);
-                return;
-            };
-            const action = recv.receiveFragment(self.allocator, seq, body, fragment) catch {
-                self.cli.releasePayload(ref);
-                return;
-            };
-
-            if (action == .drop) {
-                self.cli.releasePayload(ref);
-                return;
-            }
-
-            self.sendAck(channel_id, seq);
-            if (action == .ack_only) {
-                self.cli.releasePayload(ref);
-                return;
-            }
-            if (fragment) |frag| {
-                self.handleFragmentBytes(channel_id, frag, body);
-                self.cli.releasePayload(ref);
-            } else {
-                self.enqueueMessage(channel_id, .{ .pooled = ref });
-            }
-
-            while (recv.peekReady()) |ready_body| {
-                if (recv.readyFragment()) |frag| {
-                    self.handleFragmentBytes(channel_id, frag, ready_body);
-                } else {
-                    const future_ref = self.cli.payload_pool.allocCopy(ready_body) orelse break;
-                    self.enqueueMessage(channel_id, .{ .pooled = future_ref });
-                }
-                recv.consumeReady();
-            }
-        }
-
-        fn handleFragmentBytes(self: *Self, comptime channel_id: u8, frag: packet_mod.FragmentHeader, chunk: []const u8) void {
-            if (comptime opts.channels[channel_id].frag_config == null) return;
-            const frag_sz = if (Layout.config(channel_id).frag_config) |cfg| cfg.fragment_size else return;
-            const frag_ch = self.fragChannelPtr(channel_id) orelse return;
-            const slot_idx = @as(usize, frag.msg_id) % frag_ch.slots.len;
-            const ab = &frag_ch.slots[slot_idx];
-
-            if (ab.active and ab.msg_id != frag.msg_id) {
-                ab.deinit(self.allocator);
-            }
-
-            if (!ab.active) {
-                const data = self.allocator.alloc(u8, frag.total_size) catch return;
-                ab.* = state_mod.AssemblyBuf{
-                    .msg_id = frag.msg_id,
-                    .frag_count = frag.frag_count,
-                    .frags_received = 0,
-                    .total_size = frag.total_size,
-                    .data = data,
-                    .received_mask = @as([32]u8, @splat(0)),
-                    .active = true,
-                };
-            }
-
-            if (frag.frag_count != ab.frag_count or frag.total_size != ab.total_size) return;
-            if (ab.hasFrag(frag.frag_index)) return; // duplicate
-
-            ab.markFrag(frag.frag_index);
-            ab.frags_received += 1;
-
-            const chunk_offset = @as(usize, frag.frag_index) * frag_sz;
-            const assembled_data = ab.data.?;
-            if (chunk_offset < assembled_data.len) {
-                const copy_len = @min(chunk.len, assembled_data.len - chunk_offset);
-                @memcpy(assembled_data[chunk_offset .. chunk_offset + copy_len], chunk[0..copy_len]);
-            }
-
-            if (ab.frags_received == ab.frag_count) {
-                const assembled = ab.data.?;
-                ab.* = .{};
-                self.enqueueMessage(channel_id, .{ .assembled = assembled });
-            }
-        }
-
-        fn acceptReliableUnordered(self: *Self, comptime channel_id: u8, seq: u16) bool {
-            const recv = self.unorderedRecvStatePtr(channel_id) orelse return false;
-            const action = recv.classify(seq);
-            if (action != .stale) self.sendAck(channel_id, seq);
-            return action == .deliver;
-        }
-
-        fn enqueueMessage(self: *Self, channel_id: u8, payload: MessagePayload) void {
-            if (!self.messages.pushBack(.{
-                .channel_id = channel_id,
-                .payload = payload,
-            })) {
-                switch (payload) {
-                    .pooled => |ref| self.cli.releasePayload(ref),
-                    .assembled => |data| self.allocator.free(data),
-                }
-            }
-        }
-
-        fn reliableSendState(self: *Self, comptime channel_id: u8) ?*ChannelState(channel_id).Send {
-            return switch (opts.channels[channel_id].kind) {
-                .ReliableOrdered => self.orderedSendState(channel_id),
-                .ReliableUnordered => self.unorderedSendState(channel_id),
-                else => null,
-            };
-        }
-
-        fn orderedSendState(self: *Self, comptime channel_id: u8) ?*ChannelState(channel_id).Send {
-            if (comptime opts.channels[channel_id].kind != .ReliableOrdered) return null;
-            return &self.channel_states[channel_id].send;
-        }
-
-        fn unorderedSendState(self: *Self, comptime channel_id: u8) ?*ChannelState(channel_id).Send {
-            if (comptime opts.channels[channel_id].kind != .ReliableUnordered) return null;
-            return &self.channel_states[channel_id].send;
-        }
-
-        fn orderedRecvState(self: *Self, comptime channel_id: u8) ?*ChannelState(channel_id).Recv {
-            if (comptime opts.channels[channel_id].kind != .ReliableOrdered) return null;
-            return &self.channel_states[channel_id].recv;
-        }
-
-        fn unorderedRecvStatePtr(self: *Self, comptime channel_id: u8) ?*ChannelState(channel_id).Recv {
-            if (comptime opts.channels[channel_id].kind != .ReliableUnordered) return null;
-            return &self.channel_states[channel_id].recv;
-        }
-
-        fn ulRecvState(self: *Self, comptime channel_id: u8) ?*channel_mod.UnreliableLatestState {
-            if (comptime opts.channels[channel_id].kind != .UnreliableLatest) return null;
-            return &self.channel_states[channel_id].recv;
-        }
-
-        fn fragChannelPtr(self: *Self, comptime channel_id: u8) ?*ChannelState(channel_id).Fragments {
-            if (comptime opts.channels[channel_id].frag_config == null) return null;
-            return &self.channel_states[channel_id].fragments;
-        }
-
         fn resetChannelState(self: *Self) void {
-            inline for (opts.channels, 0..) |_, index| {
-                self.channel_states[index].deinit(self.allocator);
-            }
+            self.messages.clear();
+            self.send_cursor = .{};
+            self.ready_cursor = 0;
+            self.total_send_used = self.total_send_used.remaining(self.peer.send_used);
+            self.total_receive_used = self.total_receive_used.remaining(self.peer.receive_used);
+            self.peer = .{};
+            inline for (opts.channels, 0..) |_, index| self.channel_states[index].deinit(self.allocator);
             self.rtt_state = .{};
-        }
-
-        fn clearMessages(self: *Self) void {
-            while (self.messages.peekFront()) |msg| {
-                switch (msg.payload) {
-                    .pooled => |ref| self.cli.releasePayload(ref),
-                    .assembled => |data| self.allocator.free(data),
-                }
-                self.messages.advance();
-            }
         }
     };
 }

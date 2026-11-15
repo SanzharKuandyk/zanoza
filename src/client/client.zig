@@ -31,15 +31,18 @@ pub fn Client(comptime opts: Options) type {
 
         pub const RawMessageView = struct {
             header: packet_mod.PayloadHeader,
+            generation: u64,
             payload: Pool.Ref,
         };
 
         pub const Outgoing = struct {
             addr: root.Address,
             packet: Pkt,
+            owner: ?u64 = null,
         };
 
         state: State,
+        generation: u64 = 0,
         config: ClientConfig,
 
         client_nonce: u64,
@@ -60,7 +63,11 @@ pub fn Client(comptime opts: Options) type {
         payload_pool: Pool,
 
         pub fn init(config: ClientConfig) ClientError!Self {
-            var io_threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
+            return initWithAllocator(std.heap.page_allocator, config);
+        }
+
+        pub fn initWithAllocator(allocator: std.mem.Allocator, config: ClientConfig) ClientError!Self {
+            var io_threaded: std.Io.Threaded = .init(allocator, .{});
             errdefer io_threaded.deinit();
             const now = std.Io.Timestamp.now(io_threaded.io(), .awake);
             return .{
@@ -95,6 +102,7 @@ pub fn Client(comptime opts: Options) type {
                 .Connected => {
                     if (t -| self.last_recv > self.config.timeout_ns) {
                         self.state = .Disconnected;
+                        self.generation +%= 1;
                         self.clearHandshakeState();
                         _ = self.events.pushBack(.Disconnected);
                     }
@@ -157,6 +165,7 @@ pub fn Client(comptime opts: Options) type {
                 .ConnectionAccepted => {
                     if (self.state != .SendingResponse) return error.InvalidPacket;
                     self.state = .Connected;
+                    self.generation +%= 1;
                     self.clearHandshakeState();
                     self.last_recv = self.getCurrentTime();
                     _ = self.events.pushBack(.Connected);
@@ -166,7 +175,7 @@ pub fn Client(comptime opts: Options) type {
                     self.last_recv = self.getCurrentTime();
                     // Single copy: wire buffer -> pool.
                     const ref = self.payload_pool.allocCopy(buffer[payload.header.wireSize()..][0..payload.len]) orelse return error.IoError;
-                    if (!self.messages.pushBack(.{ .header = payload.header, .payload = ref })) {
+                    if (!self.messages.pushBack(.{ .header = payload.header, .generation = self.generation, .payload = ref })) {
                         self.payload_pool.release(ref);
                         return error.IoError;
                     }
@@ -174,6 +183,7 @@ pub fn Client(comptime opts: Options) type {
                 .Disconnect => {
                     if (self.state != .Connected) return error.InvalidPacket;
                     self.state = .Disconnected;
+                    self.generation +%= 1;
                     self.clearHandshakeState();
                     _ = self.events.pushBack(.Disconnected);
                 },
@@ -188,6 +198,7 @@ pub fn Client(comptime opts: Options) type {
             const out = self.outgoing.pushBackSlot() orelse return error.IoError;
             out.* = .{
                 .addr = self.config.server_addr,
+                .owner = self.generation,
                 .packet = .{ .Payload = .{
                     .len = @intCast(body.len),
                     .body = undefined,
@@ -202,6 +213,7 @@ pub fn Client(comptime opts: Options) type {
             const out = self.outgoing.pushBackSlot() orelse return error.IoError;
             out.* = .{
                 .addr = self.config.server_addr,
+                .owner = self.generation,
                 .packet = .{ .Payload = .{
                     .len = 0,
                     .body = undefined,
@@ -213,6 +225,7 @@ pub fn Client(comptime opts: Options) type {
         pub fn disconnect(self: *Self) void {
             if (self.state != .Connected) return;
             self.state = .Disconnected;
+            self.generation +%= 1;
             self.clearHandshakeState();
             _ = self.outgoing.pushBack(.{
                 .addr = self.config.server_addr,

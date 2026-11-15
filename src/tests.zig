@@ -616,7 +616,8 @@ test "transport drops queued input after the same client slot is reused" {
     const cid = try connectTransports(&srv, &cli);
     const raw_server = srv.getStateMachine();
 
-    try cli.sendOnChannel(2, "from the old connection");
+    try cli.getStateMachine().sendPayload("from the old connection");
+    try relayClientToServer(cli.getStateMachine(), raw_server, cli_addr);
     cli.disconnect();
     try relayClientToServer(cli.getStateMachine(), raw_server, cli_addr);
     try testing.expect(raw_server.peekMessage() != null);
@@ -776,7 +777,7 @@ test "transport loopback: fragmented ReliableOrdered channel assembles correctly
 
     // Always-fragmented empty messages still have one fragment and no user bytes.
     try fcli.sendOnChannel(0, "");
-    try testing.expect(fcli.getStateMachine().peekOutgoing().?.packet.Payload.header.fragment != null);
+    try testing.expect(fcli.getStateMachine().peekOutgoing() == null);
     for (0..4) |_| {
         fcli.tick();
         fsrv.tick();
@@ -871,10 +872,8 @@ test "transport sends full payloads and mixes ordinary messages with fragments i
         for ([_]usize{ 0, 16, 64, 65 }) |len| {
             try srv.sendOnChannel(cid, 0, data[0..len]);
             try cli.sendOnChannel(0, data[0..len]);
-            const sh = srv.getStateMachine().peekOutgoing().?.packet.Payload.header;
-            const ch = cli.getStateMachine().peekOutgoing().?.packet.Payload.header;
-            try testing.expectEqual(len > options.max_payload_size, sh.fragment != null);
-            try testing.expectEqual(len > options.max_payload_size, ch.fragment != null);
+            try testing.expect(srv.getStateMachine().peekOutgoing() == null);
+            try testing.expect(cli.getStateMachine().peekOutgoing() == null);
             for (0..4) |_| {
                 srv.tick();
                 cli.tick();
@@ -888,90 +887,6 @@ test "transport sends full payloads and mixes ordinary messages with fragments i
             try testing.expect(srv.peekMessage() == null and cli.peekMessage() == null);
         }
     }
-}
-
-test "ordered fragments retain metadata through reordering and retransmission" {
-    const S = TransportServer(frag_opts, LoopbackSocket);
-    const C = TransportClient(frag_opts, LoopbackSocket);
-    var pair: LoopbackSocket.Pair = .{};
-    var srv = try S.initWithSocket(testing.allocator, transportServerCfg(), pair.serverSocket(srv_addr));
-    defer srv.deinit();
-    var cli = try C.initWithSocket(loopbackClientCfg(), pair.clientSocket(cli_addr));
-    defer cli.deinit();
-    const cid = try connectTransports(&srv, &cli);
-    var wire: [packet_mod.maxPacketSize(frag_opts)]u8 = undefined;
-    const data: [40]u8 = @splat(0x31);
-    try srv.sendOnChannel(cid, 0, &data);
-    const first = srv.getStateMachine().pollOutgoing().?;
-    const second = srv.getStateMachine().pollOutgoing().?;
-    const third = srv.getStateMachine().pollOutgoing().?;
-    const third_len = try packet_mod.serialize(frag_opts, third.packet, &wire);
-    try cli.getStateMachine().handlePacket(wire[0..third_len]);
-    const second_len = try packet_mod.serialize(frag_opts, second.packet, &wire);
-    try cli.getStateMachine().handlePacket(wire[0..second_len]);
-    cli.tick();
-    try testing.expect(cli.peekMessage() == null);
-    // ACK the buffered followers while the first fragment remains lost.
-    srv.tick();
-    try sleepNs(120 * std.time.ns_per_ms);
-    srv.tick();
-    cli.tick();
-    const msg = cli.peekMessage() orelse return error.MissingReassembledMessage;
-    try testing.expectEqualSlices(u8, &data, cli.messageData(msg));
-    cli.consumeMessage();
-    // Replaying the original first fragment must not redeliver the message.
-    const first_len = try packet_mod.serialize(frag_opts, first.packet, &wire);
-    try cli.getStateMachine().handlePacket(wire[0..first_len]);
-    cli.tick();
-    try testing.expect(cli.peekMessage() == null);
-}
-
-test "outgoing queue rejection leaves reliable sequences and fragmented messages uncommitted" {
-    const options: zanoza.Options = .{
-        .max_clients = 4,
-        .max_payload_size = 64,
-        .outgoing_queue_size = 4,
-        .channels = &.{
-            .{ .kind = .ReliableOrdered, .reliable_buffer = 8 },
-            .{ .kind = .ReliableOrdered, .reliable_buffer = 8, .frag_config = .{ .fragment_size = 16, .policy = .always, .frag_assembly_slots = 8 } },
-        },
-    };
-    const S = TransportServer(options, LoopbackSocket);
-    const C = TransportClient(options, LoopbackSocket);
-    var pair: LoopbackSocket.Pair = .{};
-    var srv = try S.initWithSocket(testing.allocator, transportServerCfg(), pair.serverSocket(srv_addr));
-    defer srv.deinit();
-    var cli = try C.initWithSocket(loopbackClientCfg(), pair.clientSocket(cli_addr));
-    defer cli.deinit();
-    const cid = try connectTransports(&srv, &cli);
-    const data: [40]u8 = @splat(0x44);
-    try cli.sendOnChannel(0, "one");
-    try cli.sendOnChannel(0, "two");
-    try testing.expectError(error.IoError, cli.sendOnChannel(1, &data));
-    try testing.expectEqual(@as(usize, 2), cli.getStateMachine().outgoing.len);
-    try cli.sendOnChannel(0, "three");
-    try cli.sendOnChannel(0, "four");
-    try testing.expectError(error.IoError, cli.sendOnChannel(0, "rejected"));
-    for (0..3) |_| {
-        cli.tick();
-        srv.tick();
-    }
-    while (srv.peekMessage() != null) srv.consumeMessage();
-    try cli.sendOnChannel(0, "retry");
-    try testing.expectEqual(@as(u16, 5), cli.getStateMachine().peekOutgoing().?.packet.Payload.header.seq);
-    for (0..3) |_| {
-        cli.tick();
-        srv.tick();
-    }
-    while (srv.peekMessage() != null) srv.consumeMessage();
-    try cli.sendOnChannel(1, &data);
-    const fragment = cli.getStateMachine().peekOutgoing().?.packet.Payload.header.fragment.?;
-    try testing.expectEqual(@as(u16, 1), fragment.msg_id);
-    try testing.expectEqual(@as(u16, 1), cli.getStateMachine().peekOutgoing().?.packet.Payload.header.seq);
-
-    const too_big: [65]u8 = @splat(0);
-    try testing.expectError(error.MessageTooLarge, srv.sendOnChannel(cid, 0, &too_big));
-    try testing.expectError(error.MessageTooLarge, cli.sendOnChannel(0, &too_big));
 }
 
 const sized_channel_opts: zanoza.Options = .{
@@ -989,12 +904,12 @@ const sized_channel_opts: zanoza.Options = .{
         },
         .{
             .kind = .ReliableOrdered,
-            .reliable_buffer = 7,
-            .ordered_recv_window = 5,
+            .reliable_buffer = 8,
+            .ordered_recv_window = 4,
             .frag_config = .{ .policy = .when_needed, .fragment_size = 8, .frag_assembly_slots = 3 },
         },
-        .{ .kind = .ReliableUnordered, .reliable_buffer = 3, .unordered_recv_window = 4 },
-        .{ .kind = .ReliableUnordered, .reliable_buffer = 9, .unordered_recv_window = 13 },
+        .{ .kind = .ReliableUnordered, .reliable_buffer = 4, .unordered_recv_window = 4 },
+        .{ .kind = .ReliableUnordered, .reliable_buffer = 16, .unordered_recv_window = 16 },
     },
 };
 
@@ -1005,29 +920,29 @@ test "channel state uses exact configured buffer, window, and assembly types" {
         inline for (sized_channel_opts.channels, 0..) |_, index| states[index].deinit(testing.allocator);
     }
 
-    try testing.expectEqual(@as(usize, 0), @sizeOf(@TypeOf(states[0])));
+    try testing.expectEqual(@as(usize, 0), states[0].send.entries.len);
     try testing.expectEqual(@as(usize, 2), states[2].send.entries.len);
-    try testing.expectEqual(@as(usize, 7), states[3].send.entries.len);
-    try testing.expectEqual(@as(usize, 3), states[4].send.entries.len);
-    try testing.expectEqual(@as(usize, 9), states[5].send.entries.len);
-    try testing.expectEqual(@as(usize, 4), states[4].recv.seen.len);
-    try testing.expectEqual(@as(usize, 13), states[5].recv.seen.len);
-    try testing.expectEqual(@as(usize, 1), states[2].fragments.slots.len);
-    try testing.expectEqual(@as(usize, 3), states[3].fragments.slots.len);
+    try testing.expectEqual(@as(usize, 8), states[3].send.entries.len);
+    try testing.expectEqual(@as(usize, 4), states[4].send.entries.len);
+    try testing.expectEqual(@as(usize, 16), states[5].send.entries.len);
+    try testing.expectEqual(@as(usize, 4), states[4].recv.unordered.seen.len);
+    try testing.expectEqual(@as(usize, 16), states[5].recv.unordered.seen.len);
+    try testing.expectEqual(@as(usize, 1), states[2].recv.assemblies.len);
+    try testing.expectEqual(@as(usize, 3), states[3].recv.assemblies.len);
 
-    try testing.expectEqual(channel_mod.ReliableOrderedRecvAction.drop, try states[2].recv.receive(testing.allocator, 2, "future"));
-    try testing.expect(states[2].recv.futures == null);
-    try testing.expectEqual(channel_mod.ReliableOrderedRecvAction.ack_only, try states[3].recv.receive(testing.allocator, 6, "future"));
-    try testing.expectEqual(@as(usize, 5), states[3].recv.futures.?.len);
-    try testing.expectEqual(channel_mod.ReliableOrderedRecvAction.drop, try states[3].recv.receive(testing.allocator, 7, "too far"));
+    try testing.expectEqual(channel_mod.ReliableOrderedRecvAction.drop, try states[2].recv.ordered.receive(testing.allocator, 2, "future"));
+    try testing.expect(states[2].recv.ordered.futures == null);
+    try testing.expectEqual(channel_mod.ReliableOrderedRecvAction.ack_only, try states[3].recv.ordered.receive(testing.allocator, 5, "future"));
+    try testing.expectEqual(@as(usize, 4), states[3].recv.ordered.futures.?.len);
+    try testing.expectEqual(channel_mod.ReliableOrderedRecvAction.drop, try states[3].recv.ordered.receive(testing.allocator, 6, "too far"));
 
-    try testing.expectEqual(channel_mod.ReliableUnorderedRecvAction.deliver, states[4].recv.classify(10));
-    try testing.expectEqual(channel_mod.ReliableUnorderedRecvAction.stale, states[4].recv.classify(6));
-    try testing.expectEqual(channel_mod.ReliableUnorderedRecvAction.deliver, states[5].recv.classify(10));
-    try testing.expectEqual(channel_mod.ReliableUnorderedRecvAction.deliver, states[5].recv.classify(6));
+    try testing.expectEqual(channel_mod.ReliableUnorderedRecvAction.deliver, states[4].recv.unordered.classify(10));
+    try testing.expectEqual(channel_mod.ReliableUnorderedRecvAction.stale, states[4].recv.unordered.classify(6));
+    try testing.expectEqual(channel_mod.ReliableUnorderedRecvAction.deliver, states[5].recv.unordered.classify(10));
+    try testing.expectEqual(channel_mod.ReliableUnorderedRecvAction.deliver, states[5].recv.unordered.classify(6));
 }
 
-test "each transport enforces its selected channel's reliable capacity" {
+test "each transport schedules through its selected channel window" {
     const S = TransportServer(sized_channel_opts, LoopbackSocket);
     const C = TransportClient(sized_channel_opts, LoopbackSocket);
     var pair: LoopbackSocket.Pair = .{};
@@ -1044,8 +959,7 @@ test "each transport enforces its selected channel's reliable capacity" {
                 try cli.sendOnChannel(@intCast(channel_id), "data");
                 try srv.sendOnChannel(cid, @intCast(channel_id), "data");
             }
-            try testing.expectError(error.ReliableBufferFull, cli.sendOnChannel(@intCast(channel_id), "overflow"));
-            try testing.expectError(error.ReliableBufferFull, srv.sendOnChannel(cid, @intCast(channel_id), "overflow"));
+
             try testing.expectEqual(config.reliable_buffer, srv.channel_states[cid][channel_id].send.?.entries.len);
         }
     }
@@ -1071,7 +985,7 @@ test "each transport enforces its selected channel's reliable capacity" {
         client_counts[message.channel_id] += 1;
         cli.consumeMessage();
     }
-    try testing.expectEqualDeep([_]usize{ 1, 1, 2, 7, 3, 9 }, server_counts);
+    try testing.expectEqualDeep([_]usize{ 1, 1, 2, 8, 4, 16 }, server_counts);
     try testing.expectEqualDeep(server_counts, client_counts);
 
     inline for (sized_channel_opts.channels, 0..) |config, channel_id| {
@@ -1140,18 +1054,18 @@ test "per-channel assembly counts control interleaved messages and reset cleanup
     }
     try testing.expectEqualDeep([_]usize{ 1, 2 }, server_counts);
     try testing.expectEqualDeep(server_counts, client_counts);
-    try testing.expect(cli.channel_states[0].fragments.slots[0].active);
-    try testing.expect(srv.channel_states[cid][0].fragments.slots[0].active);
+    try testing.expect(cli.channel_states[0].recv.assemblies[0] != null);
+    try testing.expect(srv.channel_states[cid][0].recv.assemblies[0] != null);
 
     cli.disconnect();
     for (0..4) |_| {
         cli.tick();
         srv.tick();
     }
-    try testing.expect(!srv.channel_states[cid][0].fragments.slots[0].active);
+    try testing.expect(srv.channel_states[cid][0].recv.assemblies[0] == null);
     const reconnected_cid = try connectTransports(&srv, &cli);
-    try testing.expect(!cli.channel_states[0].fragments.slots[0].active);
-    try testing.expect(!srv.channel_states[reconnected_cid][0].fragments.slots[0].active);
+    try testing.expect(cli.channel_states[0].recv.assemblies[0] == null);
+    try testing.expect(srv.channel_states[reconnected_cid][0].recv.assemblies[0] == null);
     try cli.sendOnChannel(0, "reused");
     for (0..4) |_| {
         cli.tick();
@@ -1228,4 +1142,438 @@ test "transport initialization preserves a custom socket's declared errors" {
         transportServerCfg(),
         pair.serverSocket(srv_addr),
     ));
+}
+
+const scheduled_opts: zanoza.Options = .{
+    .max_clients = 4,
+    .max_payload_size = 16,
+    .outgoing_queue_size = 1,
+    .messages_queue_size = 1,
+    .send_bytes_per_tick = 22 * 8,
+    .channels = &.{
+        .{
+            .kind = .ReliableOrdered,
+            .reliable_buffer = 8,
+            .ordered_recv_window = 8,
+            .frag_config = .{ .policy = .when_needed, .fragment_size = 8, .frag_assembly_slots = 1 },
+            .receive_limits = .{ .max_bytes = 4096, .max_messages = 1 },
+        },
+        .{ .kind = .UnreliableLatest, .send_limits = .{ .max_bytes = 16, .max_messages = 1 } },
+        .{ .kind = .Unreliable, .send_limits = .{ .max_bytes = 16, .max_messages = 2 } },
+    },
+};
+
+fn tickAfter(transport: anytype, elapsed: u64) void {
+    transport.tickForTest(transport.getStateMachine().start_time.addDuration(.fromNanoseconds(@intCast(elapsed))));
+}
+
+test "tick streams a hundred fragments both ways through eight entries and one raw slot" {
+    const Net = @import("test_socket.zig").Network(scheduled_opts, 2);
+    const S = TransportServer(scheduled_opts, Net.Socket);
+    const C = TransportClient(scheduled_opts, Net.Socket);
+    var network: Net = .{};
+    var srv = try S.initWithSocket(testing.allocator, transportServerCfg(), network.endpoint(0));
+    defer srv.deinit();
+    var cli = try C.initWithSocketAndAllocator(testing.allocator, .{ .protocol_id = 1, .server_addr = Net.address(0) }, network.endpoint(1));
+    defer cli.deinit();
+    const cid = try connectTransports(&srv, &cli);
+    const data: [800]u8 = @splat(0xA3);
+    try cli.sendOnChannel(0, &data);
+    try srv.sendOnChannel(cid, 0, &data);
+    try testing.expectEqual(@as(usize, 0), network.captures.count());
+    try testing.expect(cli.getStateMachine().peekOutgoing() == null);
+    try testing.expect(srv.getStateMachine().peekOutgoing() == null);
+    try testing.expectEqual(@as(u16, 1), cli.channel_states[0].send.next_seq);
+    try testing.expectEqual(@as(u16, 1), srv.channel_states[cid][0].send.?.next_seq);
+    try cli.sendOnChannel(0, "behind");
+    try srv.sendOnChannel(cid, 0, "behind");
+    try cli.sendOnChannel(1, "old");
+    try cli.sendOnChannel(1, "new");
+    try srv.sendOnChannel(cid, 1, "new");
+
+    network.drop = .{ .source = 1, .ack = false, .seq = 1 };
+    network.delay = .{ .source = 0, .ack = false, .seq = 1 };
+    network.duplicate = .{ .source = 1, .ack = false, .seq = 2 };
+    const begin = 1 * std.time.ns_per_s;
+    var saw_latest: [2]bool = @splat(false);
+    var saw_bulk: [2]bool = @splat(false);
+    var saw_later: [2]bool = @splat(false);
+    var dropped_ack = false;
+    var retried = false;
+    var acked: [2]std.StaticBitSet(100) = @splat(.empty);
+    for (0..100) |turn| {
+        const now = begin + turn * 20 * std.time.ns_per_ms;
+        if (turn == 1) network.releaseDelayed();
+        if (turn == 2) network.drop = .{ .source = 0, .ack = true, .seq = 1 };
+        tickAfter(&cli, now);
+        tickAfter(&srv, now);
+        if (turn >= 2 and network.drop == null) dropped_ack = true;
+        var bytes: [2]usize = @splat(0);
+        while (network.captures.popFront()) |sent| {
+            if (sent.header.is_ack) {
+                if (sent.header.channel_id == 0 and sent.header.seq > 0 and sent.header.seq <= 100) acked[sent.destination].set(sent.header.seq - 1);
+                continue;
+            }
+            bytes[sent.source] += sent.size;
+            if (sent.header.channel_id != 0) continue;
+            if (sent.header.seq == 1 and turn > 0 and sent.source == 1) retried = true;
+            if (sent.header.fragment == null) try testing.expectEqual(@as(usize, 100), acked[sent.source].count());
+        }
+        for (bytes) |used| try testing.expect(used <= scheduled_opts.send_bytes_per_tick);
+        inline for (.{ &srv, &cli }, 0..) |receiver, index| {
+            while (receiver.peekMessage()) |message| {
+                const bytes_read = receiver.messageData(message);
+                if (message.channel_id == 1) {
+                    try testing.expect(!saw_latest[index]);
+                    try testing.expect(!saw_bulk[index]);
+                    try testing.expectEqualStrings("new", bytes_read);
+                    saw_latest[index] = true;
+                } else if (!saw_bulk[index]) {
+                    try testing.expectEqualSlices(u8, &data, bytes_read);
+                    saw_bulk[index] = true;
+                } else {
+                    try testing.expect(!saw_later[index]);
+                    try testing.expectEqualStrings("behind", bytes_read);
+                    saw_later[index] = true;
+                }
+                receiver.consumeMessage();
+            }
+        }
+        if (saw_later[0] and saw_later[1] and cli.total_send_used.max_messages == 0 and srv.total_send_used.max_messages == 0) break;
+    }
+    try testing.expect(saw_latest[0] and saw_latest[1] and saw_later[0] and saw_later[1]);
+    try testing.expect(dropped_ack and retried);
+    try testing.expectEqual(@as(usize, 0), cli.total_send_used.max_messages);
+    try testing.expectEqual(@as(usize, 0), srv.total_receive_used.max_bytes);
+}
+
+test "admission ignores raw queue capacity and latest replacement reuses storage" {
+    const Net = @import("test_socket.zig").Network(scheduled_opts, 2);
+    const S = TransportServer(scheduled_opts, Net.Socket);
+    const C = TransportClient(scheduled_opts, Net.Socket);
+    var network: Net = .{};
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var srv = try S.initWithSocket(testing.allocator, transportServerCfg(), network.endpoint(0));
+    defer srv.deinit();
+    var cli = try C.initWithSocketAndAllocator(failing.allocator(), .{ .protocol_id = 1, .server_addr = Net.address(0) }, network.endpoint(1));
+    defer cli.deinit();
+    _ = try connectTransports(&srv, &cli);
+
+    try cli.getStateMachine().sendPayload("raw");
+    try cli.sendOnChannel(1, "old");
+    const previous_capacity = try cli.sendCapacity(1);
+    failing.fail_index = failing.alloc_index;
+    var replacement = [_]u8{ 'n', 'e', 'w' };
+    try cli.sendOnChannel(1, &replacement);
+    replacement[0] = 'X';
+    try testing.expectEqualDeep(previous_capacity, try cli.sendCapacity(1));
+    failing.fail_index = std.math.maxInt(usize);
+    const full: [16]u8 = @splat(1);
+    const oversized: [17]u8 = @splat(0);
+    try cli.sendOnChannel(2, &full);
+    try testing.expectError(error.WouldBlock, cli.sendOnChannel(2, "byte limit"));
+    try cli.sendOnChannel(2, "");
+    try testing.expectError(error.WouldBlock, cli.sendOnChannel(2, ""));
+    try testing.expectError(error.MessageTooLarge, cli.sendOnChannel(2, &oversized));
+    try testing.expectEqual(@as(usize, 1), cli.getStateMachine().outgoing.count());
+    try testing.expectEqual(@as(usize, 0), network.captures.count());
+
+    tickAfter(&cli, std.time.ns_per_s);
+    tickAfter(&srv, std.time.ns_per_s);
+    var latest = false;
+    var unreliable: usize = 0;
+    while (srv.peekMessage()) |message| {
+        if (message.channel_id == 1) {
+            try testing.expectEqualStrings("new", srv.messageData(message));
+            latest = true;
+        }
+        if (message.channel_id == 2) unreliable += 1;
+        srv.consumeMessage();
+    }
+    try testing.expect(latest);
+    try testing.expectEqual(@as(usize, 2), unreliable);
+    try testing.expectEqual(@as(usize, 0), cli.total_send_used.max_bytes);
+    try cli.sendOnChannel(1, "retired");
+    cli.disconnect();
+    try testing.expectEqual(@as(usize, 0), cli.total_send_used.max_messages);
+}
+
+test "receive backpressure retains acknowledged data and retries blocked future transfers" {
+    const Net = @import("test_socket.zig").Network(scheduled_opts, 2);
+    const S = TransportServer(scheduled_opts, Net.Socket);
+    const C = TransportClient(scheduled_opts, Net.Socket);
+    var network: Net = .{};
+    var srv = try S.initWithSocket(testing.allocator, transportServerCfg(), network.endpoint(0));
+    defer srv.deinit();
+    var cli = try C.initWithSocketAndAllocator(testing.allocator, .{ .protocol_id = 1, .server_addr = Net.address(0) }, network.endpoint(1));
+    defer cli.deinit();
+    _ = try connectTransports(&srv, &cli);
+    try cli.sendOnChannel(1, "public slot");
+    tickAfter(&cli, std.time.ns_per_s);
+    tickAfter(&srv, std.time.ns_per_s);
+    try cli.sendOnChannel(0, "one");
+    try cli.sendOnChannel(0, "two");
+    try cli.sendOnChannel(0, "three");
+    network.delay = .{ .source = 1, .ack = false, .seq = 1 };
+    tickAfter(&cli, std.time.ns_per_s);
+    tickAfter(&srv, std.time.ns_per_s);
+    network.releaseDelayed();
+    tickAfter(&srv, std.time.ns_per_s);
+    tickAfter(&cli, std.time.ns_per_s);
+    try testing.expectEqual(@as(usize, 0), cli.total_send_used.max_messages);
+    try testing.expectEqualStrings("public slot", srv.messageData(srv.peekMessage().?));
+    srv.consumeMessage();
+    try testing.expectEqualStrings("one", srv.messageData(srv.peekMessage().?));
+    srv.consumeMessage();
+    tickAfter(&srv, std.time.ns_per_s);
+    try testing.expectEqualStrings("two", srv.messageData(srv.peekMessage().?));
+    srv.consumeMessage();
+    tickAfter(&srv, std.time.ns_per_s);
+    try testing.expectEqualStrings("three", srv.messageData(srv.peekMessage().?));
+
+    try cli.sendOnChannel(0, "four");
+    tickAfter(&cli, std.time.ns_per_s);
+    tickAfter(&srv, std.time.ns_per_s);
+    tickAfter(&cli, std.time.ns_per_s);
+    try testing.expectEqual(@as(usize, 1), cli.total_send_used.max_messages);
+    srv.consumeMessage();
+    const retry = std.time.ns_per_s + scheduled_opts.reliable_resend_ns;
+    tickAfter(&cli, retry);
+    tickAfter(&srv, retry);
+    tickAfter(&cli, retry);
+    try testing.expectEqualStrings("four", srv.messageData(srv.peekMessage().?));
+    srv.consumeMessage();
+    try testing.expectEqual(@as(usize, 0), cli.total_send_used.max_messages);
+    try testing.expectEqual(@as(usize, 0), srv.total_receive_used.max_messages);
+}
+
+test "reliable fragments retain their assembly across message and packet sequence wrap" {
+    const Net = @import("test_socket.zig").Network(scheduled_opts, 2);
+    const S = TransportServer(scheduled_opts, Net.Socket);
+    const C = TransportClient(scheduled_opts, Net.Socket);
+    var network: Net = .{};
+    var srv = try S.initWithSocket(testing.allocator, transportServerCfg(), network.endpoint(0));
+    defer srv.deinit();
+    var cli = try C.initWithSocketAndAllocator(testing.allocator, .{ .protocol_id = 1, .server_addr = Net.address(0) }, network.endpoint(1));
+    defer cli.deinit();
+    const cid = try connectTransports(&srv, &cli);
+    const send = &cli.channel_states[0].send;
+    send.next_seq = 65534;
+    send.oldest_seq = 65534;
+    send.next_id = 65535;
+    srv.channel_states[cid][0].recv.ordered.next_seq = 65534;
+    network.duplicate = .{ .source = 0, .ack = true, .seq = 65535 };
+    for ([_]u16{ 65535, 0 }) |id| {
+        try cli.sendOnChannel(0, "twenty bytes of data");
+        tickAfter(&cli, std.time.ns_per_s);
+        tickAfter(&srv, std.time.ns_per_s);
+        tickAfter(&cli, std.time.ns_per_s);
+        const message = srv.peekMessage() orelse return error.MissingMessage;
+        try testing.expectEqualStrings("twenty bytes of data", srv.messageData(message));
+        srv.consumeMessage();
+        while (network.captures.popFront()) |sent| {
+            if (!sent.header.is_ack) try testing.expectEqual(id, sent.header.fragment.?.msg_id);
+        }
+        try testing.expectEqual(@as(usize, 0), cli.total_send_used.max_messages);
+    }
+    try testing.expectEqual(@as(u16, 4), send.next_seq);
+}
+
+test "64 destinations share one tick budget and a blocked peer does not stop others" {
+    const options: zanoza.Options = .{
+        .max_clients = 64,
+        .max_payload_size = 16,
+        .outgoing_queue_size = 1,
+        .send_bytes_per_tick = 24,
+        .channels = &.{.{
+            .kind = .ReliableUnordered,
+            .reliable_buffer = 1,
+            .unordered_recv_window = 1,
+        }},
+    };
+    const Net = @import("test_socket.zig").Network(options, 65);
+    const S = TransportServer(options, Net.Socket);
+    const C = TransportClient(options, Net.Socket);
+    const network = try testing.allocator.create(Net);
+    network.* = .{};
+    defer testing.allocator.destroy(network);
+    var srv = try S.initWithSocket(testing.allocator, transportServerCfg(), network.endpoint(0));
+    defer srv.deinit();
+    const clients = try testing.allocator.alloc(C, 64);
+    defer testing.allocator.free(clients);
+    var initialized: usize = 0;
+    defer for (clients[0..initialized]) |*client| client.deinit();
+    for (clients, 1..) |*client, index| {
+        client.* = try C.initWithSocketAndAllocator(testing.allocator, .{ .protocol_id = 1, .server_addr = Net.address(0) }, network.endpoint(index));
+        initialized += 1;
+        const cid = try connectTransports(&srv, client);
+        try testing.expectEqual(index - 1, cid);
+    }
+
+    const bytes: [16]u8 = @splat(7);
+    for (0..64) |cid| {
+        try srv.sendOnChannel(cid, 0, &bytes);
+        try srv.sendOnChannel(cid, 0, &bytes);
+    }
+    var delivered: [64]usize = @splat(0);
+    for (0..128) |tick| {
+        const now = std.time.ns_per_s + tick * std.time.ns_per_us;
+        tickAfter(&srv, now);
+        var sent_bytes: usize = 0;
+        while (network.captures.popFront()) |sent| if (sent.source == 0 and !sent.header.is_ack) {
+            sent_bytes += sent.size;
+        };
+        try testing.expect(sent_bytes <= options.send_bytes_per_tick);
+        // The first peer never reads or acknowledges its packet.
+        for (clients[1..], 1..) |*client, index| {
+            tickAfter(client, now);
+            while (client.pollMessage() != null) delivered[index] += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), network.queues[1].count());
+    for (delivered[1..]) |count| try testing.expectEqual(@as(usize, 2), count);
+}
+
+test "reliable assembly keeps a reserved descriptor when another message cannot fit" {
+    const options: zanoza.Options = .{
+        .max_clients = 4,
+        .max_payload_size = 8,
+        .channels = &.{.{
+            .kind = .ReliableUnordered,
+            .frag_config = .{ .policy = .always, .fragment_size = 8, .frag_assembly_slots = 1 },
+            .receive_limits = .{ .max_bytes = 4096, .max_messages = 1 },
+        }},
+    };
+    const config = options.channels[0];
+    const storage = @import("message_pool.zig");
+    var receiver: @import("receive_state.zig").State(config, options.max_payload_size) = .{};
+    defer receiver.deinit(testing.allocator);
+    var peer = storage.empty;
+    var total = storage.empty;
+    const usage: storage.Usage = .{ .channel = &receiver.used, .peer = &peer, .total = &total };
+    const input = "12345678";
+    var header: packet_mod.PayloadHeader = .{
+        .seq = 1,
+        .fragment = .{ .msg_id = 1, .frag_count = 2, .frag_index = 0, .total_size = 16 },
+    };
+    try testing.expect(receiver.accept(header, input, 0, testing.allocator, usage, options.peer_receive_limits, options.total_receive_limits));
+    header.seq = 2;
+    header.fragment.?.msg_id = 2;
+    try testing.expect(!receiver.accept(header, input, 0, testing.allocator, usage, options.peer_receive_limits, options.total_receive_limits));
+    try testing.expectEqual(@as(u16, 1), receiver.unordered.newest_seq);
+    try testing.expectEqual(@as(usize, 16), total.max_bytes);
+    header.seq = 3;
+    header.fragment.?.msg_id = 1;
+    header.fragment.?.frag_index = 1;
+    try testing.expect(receiver.accept(header, input, 0, testing.allocator, usage, options.peer_receive_limits, options.total_receive_limits));
+    try testing.expect(receiver.accept(header, input, 0, testing.allocator, usage, options.peer_receive_limits, options.total_receive_limits));
+    const handle = receiver.takeReady().?;
+    try testing.expect(receiver.takeReady() == null);
+    try testing.expectEqualStrings(input ++ input, receiver.pool.data(handle).?);
+    receiver.release(handle, testing.allocator, usage);
+    try testing.expectEqualDeep(storage.empty, total);
+}
+
+test "peer and total admission limits include in-flight messages and release on teardown" {
+    const options: zanoza.Options = .{
+        .max_clients = 4,
+        .max_payload_size = 8,
+        .peer_send_limits = .{ .max_bytes = 16, .max_messages = 2 },
+        .total_send_limits = .{ .max_bytes = 17, .max_messages = 3 },
+        .channels = &.{ .{ .kind = .ReliableOrdered }, .{ .kind = .Unreliable } },
+    };
+    const Net = @import("test_socket.zig").Network(options, 3);
+    const S = TransportServer(options, Net.Socket);
+    const C = TransportClient(options, Net.Socket);
+    var network: Net = .{};
+    var srv = try S.initWithSocket(testing.allocator, transportServerCfg(), network.endpoint(0));
+    defer srv.deinit();
+    const config: zanoza.ClientConfig = .{ .protocol_id = 1, .server_addr = Net.address(0) };
+    var first = try C.initWithSocketAndAllocator(testing.allocator, config, network.endpoint(1));
+    defer first.deinit();
+    var second = try C.initWithSocketAndAllocator(testing.allocator, config, network.endpoint(2));
+    defer second.deinit();
+    const a = try connectTransports(&srv, &first);
+    const b = try connectTransports(&srv, &second);
+
+    try srv.sendOnChannel(a, 0, "12345678");
+    try srv.sendOnChannel(a, 0, "abcdefgh");
+    try testing.expectError(error.WouldBlock, srv.sendOnChannel(a, 1, ""));
+    try testing.expectEqualDeep(zanoza.QueueLimits{ .max_bytes = 1, .max_messages = 1 }, try srv.sendCapacity(b, 0));
+    try testing.expectError(error.WouldBlock, srv.sendOnChannel(b, 0, "12"));
+    try srv.sendOnChannel(b, 0, "1");
+    try testing.expectError(error.WouldBlock, srv.sendOnChannel(b, 1, ""));
+    tickAfter(&srv, std.time.ns_per_s);
+    try testing.expectEqual(@as(usize, 3), srv.total_send_used.max_messages);
+    first.disconnect();
+    tickAfter(&first, std.time.ns_per_s);
+    tickAfter(&srv, std.time.ns_per_s);
+    try testing.expectEqual(@as(usize, 1), srv.total_send_used.max_messages);
+    try testing.expectError(error.UnknownClient, srv.sendCapacity(a, 0));
+    try testing.expectEqualDeep(zanoza.QueueLimits{ .max_bytes = 15, .max_messages = 1 }, try srv.sendCapacity(b, 0));
+}
+
+test "failed descriptor allocation does not admit or retain a payload" {
+    const config: zanoza.ChannelConfig = .{ .kind = .ReliableOrdered };
+    const storage = @import("message_pool.zig");
+    var state: @import("send_state.zig").State(config, 1024) = .{};
+    var peer = storage.empty;
+    var total = storage.empty;
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const usage: storage.Usage = .{ .channel = &state.used, .peer = &peer, .total = &total };
+    defer state.deinit(failing.allocator());
+    try testing.expectError(error.OutOfMemory, state.admit(failing.allocator(), usage, config.send_limits, "payload", false, 1));
+    try testing.expectEqualDeep(storage.empty, total);
+    try testing.expect(state.peekCandidate(0, 0, 0) == null);
+    try testing.expectEqual(@as(u16, 1), state.next_seq);
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+test "failed large latest replacement preserves the queued small payload" {
+    const config: zanoza.ChannelConfig = .{ .kind = .UnreliableLatest };
+    const storage = @import("message_pool.zig");
+    var state: @import("send_state.zig").State(config, 1024) = .{};
+    var peer = storage.empty;
+    var total = storage.empty;
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const allocator = failing.allocator();
+    const usage: storage.Usage = .{ .channel = &state.used, .peer = &peer, .total = &total };
+    defer state.deinit(allocator);
+
+    try state.admit(allocator, usage, config.send_limits, "old", false, 1);
+    const before = total;
+    failing.fail_index = failing.alloc_index;
+    const large: [storage.inline_payload_limit + 1]u8 = @splat(42);
+    try testing.expectError(error.OutOfMemory, state.admit(allocator, usage, config.send_limits, &large, false, 1));
+    try testing.expectEqualDeep(before, total);
+    const candidate = state.peekCandidate(0, 0, 0).?;
+    try testing.expectEqualStrings("old", candidate.data);
+    state.commitSent(candidate, 0, allocator, usage);
+    try testing.expectEqualDeep(storage.empty, total);
+}
+
+test "small reliable payloads reuse send and receive storage after the first message" {
+    const Net = @import("test_socket.zig").Network(scheduled_opts, 2);
+    const S = TransportServer(scheduled_opts, Net.Socket);
+    const C = TransportClient(scheduled_opts, Net.Socket);
+    var network: Net = .{};
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const allocator = failing.allocator();
+    var srv = try S.initWithSocket(allocator, transportServerCfg(), network.endpoint(0));
+    defer srv.deinit();
+    var cli = try C.initWithSocketAndAllocator(allocator, .{ .protocol_id = 1, .server_addr = Net.address(0) }, network.endpoint(1));
+    defer cli.deinit();
+    _ = try connectTransports(&srv, &cli);
+
+    for (0..16) |iteration| {
+        try cli.sendOnChannel(0, "payload");
+        tickAfter(&cli, std.time.ns_per_s);
+        tickAfter(&srv, std.time.ns_per_s);
+        const message = srv.peekMessage() orelse return error.MissingMessage;
+        try testing.expectEqualStrings("payload", srv.messageData(message));
+        srv.consumeMessage();
+        tickAfter(&cli, std.time.ns_per_s);
+        try testing.expectEqualDeep(@import("message_pool.zig").empty, cli.total_send_used);
+        if (iteration == 0) failing.fail_index = failing.alloc_index;
+    }
 }

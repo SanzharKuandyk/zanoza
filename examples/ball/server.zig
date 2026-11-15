@@ -111,7 +111,7 @@ pub fn main() !void {
                             slots[b.id].y = b.y;
                         }
                         // Relay position to every other connected client.
-                        // The data slice is valid until consumeMessage(); sendOnChannel copies it.
+                        // sendOnChannel copies the borrowed bytes. The next tick transmits them.
                         for (slots) |other| {
                             if (other.cid) |cid| {
                                 if (cid != msg.cid) srv.sendOnChannel(cid, proto.CH_BALL, data) catch {};

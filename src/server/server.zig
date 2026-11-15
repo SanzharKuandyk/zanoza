@@ -15,6 +15,7 @@ const ServerConfig = @import("config.zig").ServerConfig;
 const CHALLENGE_KEY_SIZE = root.CHALLENGE_KEY_SIZE;
 const SECRET_KEY_SIZE = root.SECRET_KEY_SIZE;
 
+// TODO: once again unify methods
 pub fn Server(comptime opts: Options) type {
     comptime {
         validation.options.validate(opts);
@@ -58,7 +59,10 @@ pub fn Server(comptime opts: Options) type {
             payload: Pool.Ref,
         };
 
+        pub const OutgoingOwner = struct { slot: usize, sequence: u64 };
+
         pub const Outgoing = struct {
+            owner: ?OutgoingOwner = null,
             addr: root.Address,
             packet: Pkt,
         };
@@ -99,6 +103,8 @@ pub fn Server(comptime opts: Options) type {
             errdefer pending.deinit(allocator);
             try pending.ensureTotalCapacity(allocator, pending_cap);
 
+            const nonces = try RecentNonces(opts.nonce_window).init(allocator);
+
             var io_threaded: std.Io.Threaded = .init(allocator, .{});
             errdefer io_threaded.deinit();
             const now = std.Io.Timestamp.now(io_threaded.io(), .awake);
@@ -108,7 +114,7 @@ pub fn Server(comptime opts: Options) type {
                 .secure = config.secure,
                 .secret_key = config.secret_key,
                 .public_addresses = config.public_addresses,
-                .recent_nonces = try RecentNonces(opts.nonce_window).init(allocator),
+                .recent_nonces = nonces,
                 .challenge_key = config.challenge_key,
                 .challenge_seq = 0,
                 .config = config,
@@ -201,6 +207,7 @@ pub fn Server(comptime opts: Options) type {
             conn.last_send = self.getCurrentTime();
             out.* = .{
                 .addr = conn.addr,
+                .owner = .{ .slot = @intCast(conn.cid), .sequence = conn.sequence },
                 .packet = .{ .Payload = .{
                     .len = 0,
                     .body = undefined,
