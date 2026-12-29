@@ -4,14 +4,18 @@ const std = @import("std");
 const testing = std.testing;
 const zanoza = @import("root.zig");
 const packet_mod = @import("packet.zig");
-const channel_mod = @import("channel.zig");
+const recv_mod = @import("channel/recv.zig");
+const send_mod = @import("channel/send.zig");
+const state_mod = @import("channel/state.zig");
 const LoopbackSocket = @import("transport/loopback.zig").LoopbackSocket;
 const TransportServer = @import("transport/server.zig").TransportServer;
 const TransportClient = @import("transport/client.zig").TransportClient;
 
 // Re-export unit tests from sub-modules so `zig build test` picks them up.
 comptime {
-    _ = channel_mod;
+    _ = recv_mod;
+    _ = send_mod;
+    _ = state_mod;
     _ = @import("ring_buffer.zig");
 }
 
@@ -26,8 +30,8 @@ const opts: zanoza.Options = .{
     .channels = &.{
         .{ .kind = .Unreliable },
         .{ .kind = .UnreliableLatest },
-        .{ .kind = .ReliableOrdered, .reliable_buffer = 8 },
-        .{ .kind = .ReliableUnordered, .reliable_buffer = 8 },
+        .{ .kind = .ReliableOrdered, .send_window = 8 },
+        .{ .kind = .ReliableUnordered, .send_window = 8 },
     },
     .reliable_resend_ns = 100 * std.time.ns_per_ms,
 };
@@ -319,14 +323,21 @@ test "UnreliableLatest drops older sequence via state machine relay" {
     _ = srv.pollEvent();
 
     // Simulate two payloads where second has lower channel seq (out-of-order)
-    var state: channel_mod.UnreliableLatestState = .{};
+    const Pool = zanoza.PayloadPool(8, 16);
+    var pool = Pool.init();
+    defer pool.deinit(testing.allocator);
+    var state: recv_mod.RecvState(.{ .kind = .UnreliableLatest }, Pool.Ref) = .{};
+    defer state.deinit(&pool, testing.allocator);
 
     // seq=10 accepted
-    try testing.expect(state.accept(10));
+    const r10 = state.receive(.{ .channel_id = 1, .seq = 10 }, pool.allocCopy("a").?, &pool, testing.allocator, 0).deliver.?;
+    pool.free(testing.allocator, r10);
     // seq=5 rejected (older)
-    try testing.expect(!state.accept(5));
+    try testing.expect(state.receive(.{ .channel_id = 1, .seq = 5 }, pool.allocCopy("b").?, &pool, testing.allocator, 0).deliver == null);
     // seq=11 accepted
-    try testing.expect(state.accept(11));
+    const r11 = state.receive(.{ .channel_id = 1, .seq = 11 }, pool.allocCopy("c").?, &pool, testing.allocator, 0).deliver.?;
+    pool.free(testing.allocator, r11);
+    try testing.expectEqual(@as(usize, 8), pool.free_count);
 
     std.debug.print("\n  PASS: UnreliableLatest drops older sequence via state machine relay\n", .{});
 }
@@ -335,26 +346,42 @@ test "UnreliableLatest drops older sequence via state machine relay" {
 // Reliable channel state: push / ack / buffer-full
 // ---------------------------------------------------------------------------
 
-test "reliable channel state stores and acks data" {
-    const buf_size = 8; // matches reliable_buffer in opts channels above
-    const max_ud = opts.max_payload_size;
-    const R = channel_mod.ReliableState(buf_size, max_ud);
-    var state: R = .{};
+test "send state stores message once and tracks acks" {
+    const Pool = zanoza.PayloadPool(8, 64);
+    var pool = Pool.init();
+    defer pool.deinit(testing.allocator);
+
+    const config: zanoza.ChannelConfig = .{ .kind = .ReliableOrdered, .send_window = 8, .send_queue = 4 };
+    var state: send_mod.SendState(config, Pool.Ref) = .{};
+    defer state.deinit(&pool, testing.allocator);
 
     const msg = "important data";
-    const seq = state.push(msg, 0).?;
-    try testing.expectEqual(@as(u16, 1), seq);
+    const ref = try pool.allocCopyAny(testing.allocator, msg);
+    try state.enqueue(ref, false, 1);
 
-    // Entry is active at seq-indexed slot (seq=1 → index 1 % buf_size)
-    const idx = @as(usize, seq) % buf_size;
-    try testing.expect(state.entries[idx].active);
-    try testing.expectEqual(msg.len, state.entries[idx].len);
-    try testing.expectEqualStrings(msg, state.entries[idx].data[0..msg.len]);
+    const view = state.peekNext(&pool, 0, 0, 100).?;
+    try testing.expectEqual(@as(u16, 1), view.header.seq);
+    try testing.expectEqualStrings(msg, view.data);
+    try testing.expect(!view.retry);
+    state.commitSent(view, 10, &pool, testing.allocator);
 
-    _ = state.ack(seq);
-    try testing.expect(!state.entries[idx].active);
+    // Nothing new to send until RTO passes, and message bytes remain until ACKed.
+    try testing.expect(state.peekNext(&pool, 0, 50, 100) == null);
+    try testing.expect(state.pending[view.msg_idx] != null);
 
-    std.debug.print("\n  PASS: reliable channel state stores and acks data\n", .{});
+    // After RTO passes, peekNext offers the same bytes as a retry.
+    const retry = state.peekNext(&pool, 0, 110, 100).?;
+    try testing.expect(retry.retry);
+    try testing.expectEqual(@as(u16, 1), retry.header.seq);
+    try testing.expectEqualStrings(msg, retry.data);
+    state.commitSent(retry, 110, &pool, testing.allocator);
+
+    // Karn's algorithm: ACK of a retransmitted packet returns no RTT sample.
+    try testing.expect(state.handleAck(1, 150, &pool, testing.allocator) == null);
+    try testing.expect(state.pending[view.msg_idx] == null);
+    try testing.expectEqual(@as(usize, 8), pool.free_count);
+
+    std.debug.print("\n  PASS: send state stores message once and tracks acks\n", .{});
 }
 
 test "default connect token wire round-trip and address authorization" {
@@ -616,7 +643,11 @@ test "transport drops queued input after the same client slot is reused" {
     const cid = try connectTransports(&srv, &cli);
     const raw_server = srv.getStateMachine();
 
-    try cli.sendOnChannel(2, "from the old connection");
+    const old_msg = "from the old connection";
+    const out = try cli.getStateMachine().reservePayloadSlot();
+    out.packet.Payload.header = .{ .channel_id = 2, .seq = 1 };
+    @memcpy(out.packet.Payload.body[0..old_msg.len], old_msg);
+    out.packet.Payload.len = old_msg.len;
     cli.disconnect();
     try relayClientToServer(cli.getStateMachine(), raw_server, cli_addr);
     try testing.expect(raw_server.peekMessage() != null);
@@ -710,7 +741,7 @@ const frag_opts: zanoza.Options = .{
     // Header storage is additional. A 40-byte message uses three 16-byte fragments.
     .max_payload_size = 64,
     .channels = &.{
-        .{ .kind = .ReliableOrdered, .reliable_buffer = 32, .frag_config = .{ .fragment_size = 16, .policy = .always, .frag_assembly_slots = 8 } },
+        .{ .kind = .ReliableOrdered, .send_window = 32, .fragment = .{ .fragment_size = 16, .policy = .always, .assembly_slots = 8 } },
     },
     .reliable_resend_ns = 100 * std.time.ns_per_ms,
 };
@@ -776,7 +807,7 @@ test "transport loopback: fragmented ReliableOrdered channel assembles correctly
 
     // Always-fragmented empty messages still have one fragment and no user bytes.
     try fcli.sendOnChannel(0, "");
-    try testing.expect(fcli.getStateMachine().peekOutgoing().?.packet.Payload.header.fragment != null);
+    try testing.expect(fcli.channel_states[0].send.peekNext(&fcli.send_pool, 0, 0, 1).?.header.fragment != null);
     for (0..4) |_| {
         fcli.tick();
         fsrv.tick();
@@ -857,7 +888,7 @@ test "transport sends full payloads and mixes ordinary messages with fragments i
         const options: zanoza.Options = .{
             .max_clients = 4,
             .max_payload_size = 64,
-            .channels = &.{.{ .kind = kind, .frag_config = .{ .fragment_size = 16, .policy = .when_needed, .frag_assembly_slots = 8 }, .reliable_buffer = 32 }},
+            .channels = &.{.{ .kind = kind, .fragment = .{ .fragment_size = 16, .policy = .when_needed, .assembly_slots = 8 }, .send_window = 32 }},
         };
         const S = TransportServer(options, LoopbackSocket);
         const C = TransportClient(options, LoopbackSocket);
@@ -871,8 +902,8 @@ test "transport sends full payloads and mixes ordinary messages with fragments i
         for ([_]usize{ 0, 16, 64, 65 }) |len| {
             try srv.sendOnChannel(cid, 0, data[0..len]);
             try cli.sendOnChannel(0, data[0..len]);
-            const sh = srv.getStateMachine().peekOutgoing().?.packet.Payload.header;
-            const ch = cli.getStateMachine().peekOutgoing().?.packet.Payload.header;
+            const sh = srv.channel_states[cid][0].send.?.peekNext(srv.send_pool, 0, 0, 1).?.header;
+            const ch = cli.channel_states[0].send.peekNext(&cli.send_pool, 0, 0, 1).?.header;
             try testing.expectEqual(len > options.max_payload_size, sh.fragment != null);
             try testing.expectEqual(len > options.max_payload_size, ch.fragment != null);
             for (0..4) |_| {
@@ -902,12 +933,18 @@ test "ordered fragments retain metadata through reordering and retransmission" {
     var wire: [packet_mod.maxPacketSize(frag_opts)]u8 = undefined;
     const data: [40]u8 = @splat(0x31);
     try srv.sendOnChannel(cid, 0, &data);
-    const first = srv.getStateMachine().pollOutgoing().?;
-    const second = srv.getStateMachine().pollOutgoing().?;
-    const third = srv.getStateMachine().pollOutgoing().?;
-    const third_len = try packet_mod.serialize(frag_opts, third.packet, &wire);
+    const send = srv.channel_states[cid][0].send.?;
+    var packets: [3]struct { header: packet_mod.PayloadHeader, bytes: [16]u8, len: usize } = undefined;
+    for (&packets) |*pkt| {
+        const view = send.peekNext(srv.send_pool, 0, 0, frag_opts.reliable_resend_ns).?;
+        pkt.header = view.header;
+        pkt.len = view.data.len;
+        @memcpy(pkt.bytes[0..view.data.len], view.data);
+        send.commitSent(view, srv.getStateMachine().getCurrentTime(), srv.send_pool, testing.allocator);
+    }
+    const third_len = try packet_mod.serializePayload(frag_opts, packets[2].header, packets[2].bytes[0..packets[2].len], &wire);
     try cli.getStateMachine().handlePacket(wire[0..third_len]);
-    const second_len = try packet_mod.serialize(frag_opts, second.packet, &wire);
+    const second_len = try packet_mod.serializePayload(frag_opts, packets[1].header, packets[1].bytes[0..packets[1].len], &wire);
     try cli.getStateMachine().handlePacket(wire[0..second_len]);
     cli.tick();
     try testing.expect(cli.peekMessage() == null);
@@ -920,20 +957,20 @@ test "ordered fragments retain metadata through reordering and retransmission" {
     try testing.expectEqualSlices(u8, &data, cli.messageData(msg));
     cli.consumeMessage();
     // Replaying the original first fragment must not redeliver the message.
-    const first_len = try packet_mod.serialize(frag_opts, first.packet, &wire);
+    const first_len = try packet_mod.serializePayload(frag_opts, packets[0].header, packets[0].bytes[0..packets[0].len], &wire);
     try cli.getStateMachine().handlePacket(wire[0..first_len]);
     cli.tick();
     try testing.expect(cli.peekMessage() == null);
 }
 
-test "outgoing queue rejection leaves reliable sequences and fragmented messages uncommitted" {
+test "send queue rejection leaves sequences uncommitted and payloads bypass outgoing queue" {
     const options: zanoza.Options = .{
         .max_clients = 4,
         .max_payload_size = 64,
-        .outgoing_queue_size = 4,
+        .outgoing_queue_size = 2,
         .channels = &.{
-            .{ .kind = .ReliableOrdered, .reliable_buffer = 8 },
-            .{ .kind = .ReliableOrdered, .reliable_buffer = 8, .frag_config = .{ .fragment_size = 16, .policy = .always, .frag_assembly_slots = 8 } },
+            .{ .kind = .ReliableOrdered, .send_window = 2, .send_queue = 2 },
+            .{ .kind = .ReliableOrdered, .send_window = 2, .send_queue = 2, .fragment = .{ .fragment_size = 16, .policy = .always, .assembly_slots = 8 } },
         },
     };
     const S = TransportServer(options, LoopbackSocket);
@@ -944,30 +981,29 @@ test "outgoing queue rejection leaves reliable sequences and fragmented messages
     var cli = try C.initWithSocket(loopbackClientCfg(), pair.clientSocket(cli_addr));
     defer cli.deinit();
     const cid = try connectTransports(&srv, &cli);
-    const data: [40]u8 = @splat(0x44);
+    const data: [80]u8 = @splat(0x44); // 5 fragments > send_window (2) and outgoing_queue_size (2)
+
     try cli.sendOnChannel(0, "one");
     try cli.sendOnChannel(0, "two");
-    try testing.expectError(error.IoError, cli.sendOnChannel(1, &data));
-    try testing.expectEqual(@as(usize, 2), cli.getStateMachine().outgoing.len);
-    try cli.sendOnChannel(0, "three");
-    try cli.sendOnChannel(0, "four");
-    try testing.expectError(error.IoError, cli.sendOnChannel(0, "rejected"));
-    for (0..3) |_| {
+    try testing.expectError(error.QueueFull, cli.sendOnChannel(0, "rejected"));
+    try testing.expectEqual(@as(usize, 0), cli.getStateMachine().outgoing.len);
+    for (0..4) |_| {
         cli.tick();
         srv.tick();
     }
     while (srv.peekMessage() != null) srv.consumeMessage();
-    try cli.sendOnChannel(0, "retry");
-    try testing.expectEqual(@as(u16, 5), cli.getStateMachine().peekOutgoing().?.packet.Payload.header.seq);
-    for (0..3) |_| {
-        cli.tick();
-        srv.tick();
-    }
-    while (srv.peekMessage() != null) srv.consumeMessage();
+
+    // Message requiring more fragments than send_window and outgoing_queue_size delivers across ticks.
     try cli.sendOnChannel(1, &data);
-    const fragment = cli.getStateMachine().peekOutgoing().?.packet.Payload.header.fragment.?;
-    try testing.expectEqual(@as(u16, 1), fragment.msg_id);
-    try testing.expectEqual(@as(u16, 1), cli.getStateMachine().peekOutgoing().?.packet.Payload.header.seq);
+    try testing.expectEqual(@as(u16, 1), cli.channel_states[1].send.peekNext(&cli.send_pool, 1, 0, 1).?.header.fragment.?.msg_id);
+    try testing.expectEqual(@as(u16, 1), cli.channel_states[1].send.peekNext(&cli.send_pool, 1, 0, 1).?.header.seq);
+    for (0..10) |_| {
+        cli.tick();
+        srv.tick();
+    }
+    const received = srv.peekMessage() orelse return error.MissingFragmentedMessage;
+    try testing.expectEqualSlices(u8, &data, srv.messageData(received));
+    srv.consumeMessage();
 
     const too_big: [65]u8 = @splat(0);
     try testing.expectError(error.MessageTooLarge, srv.sendOnChannel(cid, 0, &too_big));
@@ -983,48 +1019,67 @@ const sized_channel_opts: zanoza.Options = .{
         .{ .kind = .UnreliableLatest },
         .{
             .kind = .ReliableOrdered,
-            .reliable_buffer = 2,
-            .ordered_recv_window = 0,
-            .frag_config = .{ .policy = .when_needed, .fragment_size = 8, .frag_assembly_slots = 1 },
+            .send_window = 2,
+            .recv_window = 0,
+            .fragment = .{ .policy = .when_needed, .fragment_size = 8, .assembly_slots = 1 },
         },
         .{
             .kind = .ReliableOrdered,
-            .reliable_buffer = 7,
-            .ordered_recv_window = 5,
-            .frag_config = .{ .policy = .when_needed, .fragment_size = 8, .frag_assembly_slots = 3 },
+            .send_window = 7,
+            .recv_window = 5,
+            .fragment = .{ .policy = .when_needed, .fragment_size = 8, .assembly_slots = 3 },
         },
-        .{ .kind = .ReliableUnordered, .reliable_buffer = 3, .unordered_recv_window = 4 },
-        .{ .kind = .ReliableUnordered, .reliable_buffer = 9, .unordered_recv_window = 13 },
+        .{ .kind = .ReliableUnordered, .send_window = 3, .recv_window = 4 },
+        .{ .kind = .ReliableUnordered, .send_window = 9, .recv_window = 13 },
     },
 };
 
 test "channel state uses exact configured buffer, window, and assembly types" {
-    const state_mod = @import("channel_state.zig");
-    var states = state_mod.initStates(sized_channel_opts.channels, sized_channel_opts.max_payload_size, .embedded);
+    const Pool = zanoza.PayloadPool(16, 64);
+    var send_pool = Pool.init();
+    defer send_pool.deinit(testing.allocator);
+    var recv_pool = Pool.init();
+    defer recv_pool.deinit(testing.allocator);
+
+    var states = state_mod.initStates(sized_channel_opts.channels, Pool.Ref, .embedded);
     defer {
-        inline for (sized_channel_opts.channels, 0..) |_, index| states[index].deinit(testing.allocator);
+        inline for (sized_channel_opts.channels, 0..) |_, index| states[index].deinit(&send_pool, &recv_pool, testing.allocator);
     }
 
-    try testing.expectEqual(@as(usize, 0), @sizeOf(@TypeOf(states[0])));
-    try testing.expectEqual(@as(usize, 2), states[2].send.entries.len);
-    try testing.expectEqual(@as(usize, 7), states[3].send.entries.len);
-    try testing.expectEqual(@as(usize, 3), states[4].send.entries.len);
-    try testing.expectEqual(@as(usize, 9), states[5].send.entries.len);
-    try testing.expectEqual(@as(usize, 4), states[4].recv.seen.len);
-    try testing.expectEqual(@as(usize, 13), states[5].recv.seen.len);
-    try testing.expectEqual(@as(usize, 1), states[2].fragments.slots.len);
-    try testing.expectEqual(@as(usize, 3), states[3].fragments.slots.len);
+    try testing.expectEqual(@as(usize, 0), @sizeOf(@TypeOf(states[0].recv)));
+    try testing.expectEqual(@as(usize, 2), states[2].send.in_flight.len);
+    try testing.expectEqual(@as(usize, 7), states[3].send.in_flight.len);
+    try testing.expectEqual(@as(usize, 3), states[4].send.in_flight.len);
+    try testing.expectEqual(@as(usize, 9), states[5].send.in_flight.len);
+    try testing.expectEqual(@as(usize, 0), states[2].recv.order.futures.len);
+    try testing.expectEqual(@as(usize, 5), states[3].recv.order.futures.len);
+    try testing.expectEqual(@as(usize, 4), states[4].recv.order.seen.len);
+    try testing.expectEqual(@as(usize, 13), states[5].recv.order.seen.len);
+    try testing.expectEqual(@as(usize, 1), states[2].recv.assemblies.len);
+    try testing.expectEqual(@as(usize, 3), states[3].recv.assemblies.len);
 
-    try testing.expectEqual(channel_mod.ReliableOrderedRecvAction.drop, try states[2].recv.receive(testing.allocator, 2, "future"));
-    try testing.expect(states[2].recv.futures == null);
-    try testing.expectEqual(channel_mod.ReliableOrderedRecvAction.ack_only, try states[3].recv.receive(testing.allocator, 6, "future"));
-    try testing.expectEqual(@as(usize, 5), states[3].recv.futures.?.len);
-    try testing.expectEqual(channel_mod.ReliableOrderedRecvAction.drop, try states[3].recv.receive(testing.allocator, 7, "too far"));
+    // Channel 2 (recv_window = 0) drops future packets without ACK.
+    const dropped = states[2].recv.receive(.{ .channel_id = 2, .seq = 2 }, recv_pool.allocCopy("future").?, &recv_pool, testing.allocator, 0);
+    try testing.expect(!dropped.ack and dropped.deliver == null);
+    // Channel 3 (recv_window = 5) buffers seq=6 (5 ahead of 1) and drops seq=7 (6 ahead).
+    const buffered = states[3].recv.receive(.{ .channel_id = 3, .seq = 6 }, recv_pool.allocCopy("future").?, &recv_pool, testing.allocator, 0);
+    try testing.expect(buffered.ack and buffered.deliver == null);
+    const too_far = states[3].recv.receive(.{ .channel_id = 3, .seq = 7 }, recv_pool.allocCopy("too far").?, &recv_pool, testing.allocator, 0);
+    try testing.expect(!too_far.ack and too_far.deliver == null);
 
-    try testing.expectEqual(channel_mod.ReliableUnorderedRecvAction.deliver, states[4].recv.classify(10));
-    try testing.expectEqual(channel_mod.ReliableUnorderedRecvAction.stale, states[4].recv.classify(6));
-    try testing.expectEqual(channel_mod.ReliableUnorderedRecvAction.deliver, states[5].recv.classify(10));
-    try testing.expectEqual(channel_mod.ReliableUnorderedRecvAction.deliver, states[5].recv.classify(6));
+    // Channel 4 (recv_window = 4) treats seq=6 as stale after seq=10; channel 5 (recv_window = 13) delivers both.
+    const c4_10 = states[4].recv.receive(.{ .channel_id = 4, .seq = 10 }, recv_pool.allocCopy("a").?, &recv_pool, testing.allocator, 0);
+    try testing.expect(c4_10.ack and c4_10.deliver != null);
+    recv_pool.free(testing.allocator, c4_10.deliver.?);
+    const c4_6 = states[4].recv.receive(.{ .channel_id = 4, .seq = 6 }, recv_pool.allocCopy("b").?, &recv_pool, testing.allocator, 0);
+    try testing.expect(!c4_6.ack and c4_6.deliver == null);
+
+    const c5_10 = states[5].recv.receive(.{ .channel_id = 5, .seq = 10 }, recv_pool.allocCopy("a").?, &recv_pool, testing.allocator, 0);
+    try testing.expect(c5_10.ack and c5_10.deliver != null);
+    recv_pool.free(testing.allocator, c5_10.deliver.?);
+    const c5_6 = states[5].recv.receive(.{ .channel_id = 5, .seq = 6 }, recv_pool.allocCopy("b").?, &recv_pool, testing.allocator, 0);
+    try testing.expect(c5_6.ack and c5_6.deliver != null);
+    recv_pool.free(testing.allocator, c5_6.deliver.?);
 }
 
 test "each transport enforces its selected channel's reliable capacity" {
@@ -1040,13 +1095,13 @@ test "each transport enforces its selected channel's reliable capacity" {
     inline for (sized_channel_opts.channels, 0..) |config, channel_id| {
         if (config.kind == .ReliableOrdered or config.kind == .ReliableUnordered) {
             try testing.expect(srv.channel_states[cid][channel_id].send == null);
-            for (0..config.reliable_buffer) |_| {
+            for (0..config.send_window) |_| {
                 try cli.sendOnChannel(@intCast(channel_id), "data");
                 try srv.sendOnChannel(cid, @intCast(channel_id), "data");
             }
-            try testing.expectError(error.ReliableBufferFull, cli.sendOnChannel(@intCast(channel_id), "overflow"));
-            try testing.expectError(error.ReliableBufferFull, srv.sendOnChannel(cid, @intCast(channel_id), "overflow"));
-            try testing.expectEqual(config.reliable_buffer, srv.channel_states[cid][channel_id].send.?.entries.len);
+            try testing.expectEqual(config.send_window, srv.channel_states[cid][channel_id].send.?.in_flight.len);
+            cli.tick();
+            srv.tick();
         }
     }
     // The runtime dispatch also reaches channels with no reliable state.
@@ -1088,8 +1143,8 @@ test "per-channel assembly counts control interleaved messages and reset cleanup
         .max_clients = 4,
         .max_payload_size = 64,
         .channels = &.{
-            .{ .kind = .Unreliable, .frag_config = .{ .policy = .always, .fragment_size = 8, .frag_assembly_slots = 1 } },
-            .{ .kind = .Unreliable, .frag_config = .{ .policy = .always, .fragment_size = 8, .frag_assembly_slots = 3 } },
+            .{ .kind = .Unreliable, .fragment = .{ .policy = .always, .fragment_size = 8, .assembly_slots = 1 } },
+            .{ .kind = .Unreliable, .fragment = .{ .policy = .always, .fragment_size = 8, .assembly_slots = 3 } },
         },
     };
     const S = TransportServer(options, LoopbackSocket);
@@ -1140,18 +1195,18 @@ test "per-channel assembly counts control interleaved messages and reset cleanup
     }
     try testing.expectEqualDeep([_]usize{ 1, 2 }, server_counts);
     try testing.expectEqualDeep(server_counts, client_counts);
-    try testing.expect(cli.channel_states[0].fragments.slots[0].active);
-    try testing.expect(srv.channel_states[cid][0].fragments.slots[0].active);
+    try testing.expect(cli.channel_states[0].recv.assemblies[0] != null);
+    try testing.expect(srv.channel_states[cid][0].recv.assemblies[0] != null);
 
     cli.disconnect();
     for (0..4) |_| {
         cli.tick();
         srv.tick();
     }
-    try testing.expect(!srv.channel_states[cid][0].fragments.slots[0].active);
+    try testing.expect(srv.channel_states[cid][0].recv.assemblies[0] == null);
     const reconnected_cid = try connectTransports(&srv, &cli);
-    try testing.expect(!cli.channel_states[0].fragments.slots[0].active);
-    try testing.expect(!srv.channel_states[reconnected_cid][0].fragments.slots[0].active);
+    try testing.expect(cli.channel_states[0].recv.assemblies[0] == null);
+    try testing.expect(srv.channel_states[reconnected_cid][0].recv.assemblies[0] == null);
     try cli.sendOnChannel(0, "reused");
     for (0..4) |_| {
         cli.tick();

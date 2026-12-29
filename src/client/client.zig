@@ -13,7 +13,7 @@ pub fn Client(comptime opts: Options) type {
     comptime validation.options.validate(opts);
 
     const Pkt = packet_mod.Packet(opts);
-    const Pool = PayloadPool(opts.messages_queue_size, opts.max_payload_size);
+    const Pool = PayloadPool(opts.poolCapacity(), opts.max_payload_size);
     const ConnectTokenType = if (opts.ConnectToken == void)
         DefaultConnectToken(opts.user_data_size, opts.max_token_addresses)
     else

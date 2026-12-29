@@ -13,7 +13,7 @@ pub const net_opts: zanoza.Options = .{
     .channels = &.{
         .{ .kind = .UnreliableLatest }, // ch 0 — ball state (server → clients)
         .{ .kind = .UnreliableLatest }, // ch 1 — paddle state (server → clients)
-        .{ .kind = .ReliableOrdered, .reliable_buffer = 32 }, // ch 2 — actions/events
+        .{ .kind = .ReliableOrdered, .send_window = 32 }, // ch 2 — actions/events
         .{ .kind = .UnreliableLatest }, // ch 3 — player input / heartbeat (client → server)
         .{ .kind = .Unreliable }, // ch 4 — chat: fire-and-forget
     },

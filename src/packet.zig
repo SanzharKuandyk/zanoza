@@ -130,6 +130,42 @@ pub fn serialize(comptime opts: Options, packet: Packet(opts), out: []u8) Serial
     return writer.buffered().len;
 }
 
+pub fn serializePayload(comptime opts: Options, header: PayloadHeader, bytes: []const u8, out: []u8) SerializeError!usize {
+    if (bytes.len > opts.max_payload_size) return error.PayloadTooLarge;
+    const needed = header.wireSize() + bytes.len;
+    if (out.len < needed) return error.BufferTooSmall;
+    var writer = std.Io.Writer.fixed(out);
+    writer.writeByte(PROTOCOL_VERSION) catch unreachable;
+    writePayload(opts, &writer, header, bytes) catch |err| switch (err) {
+        error.WriteFailed => return error.BufferTooSmall,
+        error.InvalidPacket => return error.InvalidPacket,
+        error.PayloadTooLarge => return error.PayloadTooLarge,
+    };
+    return writer.buffered().len;
+}
+
+fn writePayload(comptime opts: Options, writer: *std.Io.Writer, header: PayloadHeader, bytes: []const u8) WriteError!void {
+    const len: u16 = @intCast(bytes.len);
+    try validatePayload(opts, header, len);
+
+    var flags: u8 = 0;
+    if (header.is_ack) flags |= ACK_FLAG;
+    if (header.fragment != null) flags |= FRAGMENT_FLAG;
+
+    try writer.writeByte(@backingInt(PacketKind.Payload));
+    try writer.writeByte(flags);
+    try writer.writeByte(header.channel_id);
+    try writer.writeInt(u16, header.seq, .big);
+    try writer.writeInt(u16, len, .big);
+    if (header.fragment) |fragment| {
+        try writer.writeInt(u16, fragment.msg_id, .big);
+        try writer.writeByte(fragment.frag_count);
+        try writer.writeByte(fragment.frag_index);
+        try writer.writeInt(u16, fragment.total_size, .big);
+    }
+    try writer.writeAll(bytes);
+}
+
 fn writePacket(comptime opts: Options, packet: Packet(opts), writer: *std.Io.Writer) WriteError!void {
     try writer.writeByte(PROTOCOL_VERSION);
     switch (packet) {
@@ -160,26 +196,7 @@ fn writePacket(comptime opts: Options, packet: Packet(opts), writer: *std.Io.Wri
         },
         .ConnectionAccepted => try writer.writeByte(@backingInt(PacketKind.ConnectionAccepted)),
         .Disconnect => try writer.writeByte(@backingInt(PacketKind.Disconnect)),
-        .Payload => |payload| {
-            try validatePayload(opts, payload.header, payload.len);
-
-            var flags: u8 = 0;
-            if (payload.header.is_ack) flags |= ACK_FLAG;
-            if (payload.header.fragment != null) flags |= FRAGMENT_FLAG;
-
-            try writer.writeByte(@backingInt(PacketKind.Payload));
-            try writer.writeByte(flags);
-            try writer.writeByte(payload.header.channel_id);
-            try writer.writeInt(u16, payload.header.seq, .big);
-            try writer.writeInt(u16, payload.len, .big);
-            if (payload.header.fragment) |fragment| {
-                try writer.writeInt(u16, fragment.msg_id, .big);
-                try writer.writeByte(fragment.frag_count);
-                try writer.writeByte(fragment.frag_index);
-                try writer.writeInt(u16, fragment.total_size, .big);
-            }
-            try writer.writeAll(payload.body[0..payload.len]);
-        },
+        .Payload => |payload| try writePayload(opts, writer, payload.header, payload.body[0..payload.len]),
     }
 }
 
@@ -306,7 +323,7 @@ pub fn Payload(comptime opts: Options) type {
 }
 
 fn validFragment(comptime opts: Options, channel_id: u8, fragment: FragmentHeader, len: usize) bool {
-    if (opts.channels[channel_id].frag_config) |cfg| {
+    if (opts.channels[channel_id].fragment) |cfg| {
         const fragment_size = cfg.fragment_size;
         const total_size: usize = fragment.total_size;
         const expected_count = if (total_size == 0) 1 else (total_size - 1) / fragment_size + 1;

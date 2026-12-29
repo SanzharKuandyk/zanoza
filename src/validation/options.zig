@@ -43,16 +43,23 @@ pub fn validate(comptime opts: root.Options) void {
             @compileError("Options.channels supports at most 128 entries");
 
         for (opts.channels) |ch| {
+            requirePowerOfTwo("ChannelConfig.send_queue", ch.send_queue);
             switch (ch.kind) {
-                .ReliableOrdered, .ReliableUnordered => {
-                    if (ch.reliable_buffer == 0)
-                        @compileError("ChannelConfig.reliable_buffer must be greater than zero for reliable channels");
+                .ReliableOrdered => {
+                    if (ch.send_window == 0)
+                        @compileError("ChannelConfig.send_window must be greater than zero for reliable channels");
+                },
+                .ReliableUnordered => {
+                    if (ch.send_window == 0)
+                        @compileError("ChannelConfig.send_window must be greater than zero for reliable channels");
+                    if (ch.recv_window == 0)
+                        @compileError("ChannelConfig.recv_window must be greater than zero for ReliableUnordered channels");
                 },
                 else => {},
             }
-            if (ch.frag_config) |cfg| {
-                if (cfg.frag_assembly_slots == 0)
-                    @compileError("FragConfig.frag_assembly_slots must be greater than zero");
+            if (ch.fragment) |cfg| {
+                if (cfg.assembly_slots == 0)
+                    @compileError("FragConfig.assembly_slots must be greater than zero");
                 if (ch.kind == .UnreliableLatest)
                     @compileError("UnreliableLatest channels do not support fragmentation; use Unreliable instead");
                 if (cfg.fragment_size == 0)
