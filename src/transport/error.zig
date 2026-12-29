@@ -8,6 +8,8 @@ pub const TransportError = error{
     InvalidChannel,
     /// The complete message exceeds the channel or fragment wire limits.
     MessageTooLarge,
+    /// The channel's outgoing message queue is full.
+    QueueFull,
     /// The next reliable send slots are still awaiting acknowledgement.
     ReliableBufferFull,
 } || std.mem.Allocator.Error;

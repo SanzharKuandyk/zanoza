@@ -6,8 +6,8 @@ pub const Address = std.Io.net.IpAddress;
 
 pub const handshake = @import("handshake.zig");
 
-pub const ChannelKind = @import("channel.zig").ChannelKind;
-pub const ChannelConfig = @import("channel.zig").ChannelConfig;
+pub const ChannelKind = @import("channel/config.zig").ChannelKind;
+pub const ChannelConfig = @import("channel/config.zig").ChannelConfig;
 
 /// Single comptime config shared by both Server and Client.
 /// Both sides must use identical options — the wire format depends on it.
@@ -28,13 +28,20 @@ pub const Options = struct {
     /// User-provided ConnectToken type. `void` = use zanoza's built-in default.
     ConnectToken: type = void,
     /// Per-channel configuration. Index = channel_id. At least one channel required.
-    /// Use `ChannelConfig{ .kind = .ReliableOrdered, .reliable_buffer = 32, ... }`.
+    /// Use `ChannelConfig{ .kind = .ReliableOrdered, .send_window = 32, ... }`.
     channels: []const ChannelConfig = &.{.{ .kind = .Unreliable }},
     /// Nanoseconds before an unACKed reliable message is resent.
     reliable_resend_ns: u64 = 100 * std.time.ns_per_ms,
     /// Capacity of the incoming message queue in TransportServer/TransportClient.
     /// Sized separately from events_queue_size because messages arrive far more often.
     messages_queue_size: usize = 256,
+
+    /// Slot count for the shared PayloadPool backing sends, receives, futures, and assemblies.
+    pub fn poolCapacity(self: Options) usize {
+        var max_send_queue: usize = 0;
+        for (self.channels) |ch| max_send_queue = @max(max_send_queue, ch.send_queue);
+        return @max(self.messages_queue_size * 2, max_send_queue);
+    }
 };
 
 pub const Client = @import("client/client.zig").Client;
@@ -58,7 +65,7 @@ pub const LoopbackSocket = @import("transport/loopback.zig").LoopbackSocket;
 pub const PayloadPool = @import("payload_pool.zig").PayloadPool;
 
 comptime {
-    _ = @import("channel.zig");
+    _ = @import("channel/state.zig");
     _ = @import("payload_pool.zig");
     _ = @import("tests.zig");
 }

@@ -30,7 +30,7 @@ pub fn Server(comptime opts: Options) type {
     const PendingConnections = std.AutoArrayHashMapUnmanaged(AddressKey, PendingConn);
     const Pkt = packet_mod.Packet(opts);
     const PayloadHeader = packet_mod.PayloadHeader;
-    const Pool = PayloadPool(opts.messages_queue_size, opts.max_payload_size);
+    const Pool = PayloadPool(opts.poolCapacity(), opts.max_payload_size);
 
     return struct {
         const Self = @This();
